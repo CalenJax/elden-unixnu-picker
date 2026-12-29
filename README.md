@@ -4,6 +4,15 @@
 
 源码和测试提交到本仓库 `main`，已构建并通过校验的 UEFI 产物发布到 [GitHub Releases](https://github.com/CalenJax/elden-unixnu-picker/releases)。上传步骤、目录边界和回读约束见 [`docs/GITHUB_UPLOAD.md`](docs/GITHUB_UPLOAD.md)。
 
+## 当前 Picker v3 改动
+
+- **默认中文**：`[ui].lang` 未指定时默认 `zh`，界面右上角/底部语言胶囊仍可切换中文与 English。
+- **记住上次启动的系统**：启动 macOS / Android / Linux 前把条目写入 `macos_nvram` 的独立槽位（slot 2，分区偏移 8192，独立于 boot guard 尝试计数）；下次进入菜单时默认选中并倒计时到该系统，一次性 Stage 0 handoff 请求仍可覆盖这个默认项。
+- **Recovery / EDL 9008**：新增两个工具胶囊。Recovery 向 PMIC reboot-reason 写入 mode `0x01` 后冷重启；EDL 9008 先确认下载 cookie 寄存器（`0x1FD9000`）所在 MMIO 已映射，写入 `0x10` 并读回校验后冷重启（真机未验证）。
+- **作者署名**：Picker 右上角作者名改为 `UniXNU X CalenJax`。
+- **六胶囊布局**：`reset`、`shutdown`、`fastboot`、`recovery`、`edl` 加语言胶囊共 6 个；1600 px 宽度下自动折成两行（每行 `ceil(n/2)` 个），3040×1904 保持单行。
+- 配置生成器默认 `lang = "zh"`，并生成五个工具条目。
+
 ## 当前 Picker v2 改动
 
 - **横屏显示**：将 Picker 在 1904×3040 端口 GOP 上的软件旋转改为 **90° CCW**，相比初始横屏方向翻转 180°；绘制矩形、像素缓冲（`mRotBuf`）与触摸坐标同步保持一致。
@@ -18,7 +27,8 @@
 | `patches/v1.0.0-elden/08-build-tools-and-signing.patch` | 设备补丁中的 Picker、UEFI 与测试改动 |
 | `scripts/multiboot/menu_builder.py` | 多系统配置生成器，默认多 OS 超时 8 秒 |
 | `tests/test_multiboot_toolkit.py` | 菜单生成与 8 秒超时回归测试 |
-| `out/UniXNU-picker-v2.diff` | 针对设备仓库的完整变更 diff |
+| `out/UniXNU-picker-v2.diff` | v2 针对设备仓库的完整变更 diff |
+| `out/UniXNU-picker-v3.diff` | v3 针对设备仓库的完整变更 diff |
 
 ## 源码与构建
 

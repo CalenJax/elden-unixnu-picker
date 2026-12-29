@@ -13,7 +13,7 @@ title = "Lenovo Legion Y700 Gen 4"
 console = "graphics"
 layout = "auto"
 theme = "picker"
-lang = "en"
+lang = "zh"
 
 [[entry]]
 id = "macos"
@@ -44,3 +44,15 @@ id = "fastboot"
 title = "Fastboot"
 type = "action"
 action = "fastboot"
+
+[[entry]]
+id = "recovery"
+title = "Recovery"
+type = "action"
+action = "recovery"
+
+[[entry]]
+id = "edl"
+title = "EDL 9008"
+type = "action"
+action = "edl"
