@@ -46,7 +46,7 @@ export ERHAI_BOARD=elden
 
 - 设备仓库的 `scripts/run_upstream_host_tests.sh`：在干净完整基线上验证 8 个补丁可依序应用，**146/146 套件通过**（ASan+UBSan，clang++），0 失败。
 - `scripts/verify_release.py --unixnu-efi <build-out>/UniXNU.efi`：通过 framebuffer / SDAM2 / Android cold-reset 门禁。
-- 已验证的 v2 构建产物 SHA-256：`74ba64226e65a24eeabc7ea6c71977eac7c79e194e9c72978d9b294bd458612b`（本仓库不分发二进制镜像，由用户按文档在本地构建）。
+- 已验证的 v2 构建产物 SHA-256：`74ba64226e65a24eeabc7ea6c71977eac7c79e194e9c72978d9b294bd458612b`（源码仓库不提交二进制；对应成品见 GitHub Releases）。
 - 真机验证（Y700 第四代）：显示方向已按 90° CCW 调整、8 秒自动选择、触摸与音量键均通过用户实测。
 
 ## 兼容性与回滚
