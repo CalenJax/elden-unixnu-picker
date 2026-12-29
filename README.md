@@ -2,6 +2,8 @@
 
 面向 **Lenovo Legion Y700 第四代（TB322FC / elden）** 的 UniXNU 启动菜单源码、补丁与构建说明。本仓库基于社区设备仓库 `legion-y700-gen4-macos` 的 `v1.0.1-elden` 源码整理，**不是**原作者官方仓库。
 
+源码和测试提交到本仓库 `main`，已构建并通过校验的 UEFI 产物发布到 [GitHub Releases](https://github.com/CalenJax/elden-unixnu-picker/releases)。上传步骤、目录边界和回读约束见 [`docs/GITHUB_UPLOAD.md`](docs/GITHUB_UPLOAD.md)。
+
 ## 当前 Picker v2 改动
 
 - **横屏显示**：将 Picker 在 1904×3040 端口 GOP 上的软件旋转改为 **90° CCW**，相比初始横屏方向翻转 180°；绘制矩形、像素缓冲（`mRotBuf`）与触摸坐标同步保持一致。
