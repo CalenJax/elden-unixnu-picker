@@ -16,7 +16,6 @@
 | `patches/v1.0.0-elden/08-build-tools-and-signing.patch` | 设备补丁中的 Picker、UEFI 与测试改动 |
 | `scripts/multiboot/menu_builder.py` | 多系统配置生成器，默认多 OS 超时 8 秒 |
 | `tests/test_multiboot_toolkit.py` | 菜单生成与 8 秒超时回归测试 |
-| `docs/NEW_WINDOW_HANDOFF.md` | 构建、测试、刷写与 UI 美化交接说明 |
 | `out/UniXNU-picker-v2.diff` | 针对设备仓库的完整变更 diff |
 
 ## 源码与构建
@@ -33,7 +32,15 @@ export ERHAI_BOARD=elden
 ./tools/build firmware --inputs "$INPUTS" --output "$OUT" --esp
 ```
 
-标准固件构建需要 x86_64 Linux + Docker；只编译固件的详细最小步骤、本机 arm64 macOS 使用固定 LLVM/Mu Basecore 的原生 CLANGPDB 路线，以及 Picker UI 美化的硬约束，见 [`docs/NEW_WINDOW_HANDOFF.md`](docs/NEW_WINDOW_HANDOFF.md)。
+标准固件构建需要 x86_64 Linux + Docker。也可以使用固定版本的 LLVM、Mu Basecore 和 EDK2 在 arm64 macOS 上执行 CLANGPDB 原生构建；只编译固件不需要 XNU、KDK 或 IPSW。
+
+## 构建与兼容要点
+
+- 只编译固件可使用上游 `tools/build firmware --inputs "$INPUTS" --output "$OUT" --esp`，产出 `UniXNU.efi`、`Ext4Dxe.efi`、`erhai-esp.fd`。
+- 本机 arm64 macOS 的替代路线使用固定提交的 `Mu_Basecore`、`uefi-sheng`、`UniXNU`、`ext4`，以及 CLANGPDB 所需工具链（`clang`、`lld-link`、`llvm-lib`、`llvm-rc`、`llvm-ar`）；不需要 Apple macOS 系统镜像或完整 XNU 构建环境。
+- Picker 的 `mRotBuf` 位于 `.bss`，绘制通过 `Gop->Blt`，不得在渲染循环中反复申请内存；`fallback_timeout` 必须保持在 1..15 秒内以避开 Gunyah 30 秒看门狗。
+- 触摸数据由 `nt36536_contacts()` 转为物理横屏坐标；ErhaiTouch 不再做以实现当前显示方向为目的的第二次旋转。
+- `PickerAssets.h` 是由 `tools/gen-picker-assets.py` 生成的固定 178 字形子集与图标资产；任何文案或图标变更都必须走生成器，不可手改，且保留 SPDX 与 OFL-1.1 头。
 
 ## 验证
 
@@ -44,7 +51,7 @@ export ERHAI_BOARD=elden
 
 ## 兼容性与回滚
 
-设备写盘前保留上一版本 `EFI/UniXNU/UniXNU.prev.efi`；`UniXNULaunchDxe` 在连续两次启动失败时自动回退；macOS 侧 `DarwinBoot` 使用 `BOOT.BIN` / `BOOT.PREV.BIN` 与 `IDENTITY.BIN` 保持原有回退链。完整说明见 [`docs/NEW_WINDOW_HANDOFF.md`](docs/NEW_WINDOW_HANDOFF.md)。
+设备写盘前保留上一版本 `EFI/UniXNU/UniXNU.prev.efi`；`UniXNULaunchDxe` 在连续两次启动失败时自动回退；macOS 侧 `DarwinBoot` 使用 `BOOT.BIN` / `BOOT.PREV.BIN` 与 `IDENTITY.BIN` 保持原有回退链。
 
 ## 许可与来源
 
@@ -52,7 +59,7 @@ export ERHAI_BOARD=elden
 - 代码、工具、补丁及文档沿用上游协议 **BSD-2-Clause-Patent**，见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)。
 - 原设备仓库：`https://github.com/chenyuhao0628/legion-y700-gen4-macos`（上游社区基线，非本仓库）。
 - 上游设备适配基线：`https://github.com/yzddmr6/onepluspad-2pro-macos`，提交 `4c19514f`。
-- 本仓库不包含 Apple 系统镜像、供应商闭源固件、Firehose 工具或预构建的 BOOT.BIN；构建输入需按上游文档自行准备。
+- 本仓库不包含 Apple 系统镜像、供应商闭源固件、Firehose 工具或预构建的 BOOT.BIN；带有 UEFI 固件附件的 Release 只包含本项目基于公开源码构建的 UEFI 产物。
 
 ---
 
