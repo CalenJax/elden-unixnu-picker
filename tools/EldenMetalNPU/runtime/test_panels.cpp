@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#define ELDEN_SOCKET_PAIR_TEST
+#define ELDEN_SIMDGROUP_TRIAL
+#include "Unified.h"
+#include "Transport.h"
+#include <memory>
+#include <cstdio>
+#include <thread>
+#include "../native/PanelPlan.h"
+#include <cassert>
+#include <vector>
+#include <cmath>
+
+// Model the three VTCM ranges and every tile transfer, including the
+// short final stripe. The indices in B are transposed at tile granularity.
+static void checkStripe(unsigned n) {
+    const auto s=eldenStripe(n);
+    const unsigned k=s.depth, rows=k/2;
+    assert(k==n/32 && s.rows && s.columns && !(rows%s.rows));
+    assert(eldenStripeBytes(s)<=eldenPanelBytes);
+    assert(((eldenStripeBytes(s)-eldenScaleBytes)&255)==0);
+    std::vector<unsigned> reads(rows*k),weights(k*k),writes(rows*k);
+    unsigned passes=0;
+    for(unsigned j=0;j<k;j+=s.columns) {
+        unsigned width=std::min(s.columns,k-j);
+        ++passes;
+        for(unsigned t=0;t<width*k;t++) ++weights.at(j*k+t);
+        for(unsigned i=0;i<rows;i+=s.rows) {
+            for(unsigned t=0;t<s.rows*k;t++) ++reads.at(i*k+t);
+            for(unsigned r=0;r<s.rows;r++) for(unsigned c=0;c<width;c++) {
+                assert(r*width+c<s.rows*s.columns);
+                ++writes.at((i+r)*k+j+c);
+            }
+        }
+    }
+    assert(passes==n/512-1);
+    for(auto v:reads) assert(v==passes);
+    for(auto v:weights) assert(v==1);
+    for(auto v:writes) assert(v==1);
+    printf("PASS stripe n=%u passes=%u VTCM=%u\n",n,passes,eldenStripeBytes(s));
+}
+
+// A truncated reply must not expose a partial output or remain reusable.
+static void checkExchange() {
+    elden::Client client;
+    int fd=client.openTestPair();
+    assert(fd>=0);
+    std::thread peer([&] {
+        elden::Request request{};
+        assert(elden::transfer(fd,&request,sizeof request,false));
+        assert(request.magic==elden::signature && request.method==ELDEN_PANEL_1024);
+        std::vector<uint8_t> packet(eldenInputBytes(request.method));
+        assert(elden::transfer(fd,packet.data(),packet.size(),false));
+        elden::Reply reply{elden::signature,request.method,1,1};
+        assert(elden::transfer(fd,&reply,sizeof reply,true));
+        assert(elden::transfer(fd,packet.data(),17,true));
+        close(fd);
+    });
+    auto b=std::make_unique<elden::compute::Scratch>();
+    assert(!client.run(ELDEN_PANEL_1024,b.get(),b->output));
+    peer.join();
+    assert(!client.last.serial && !client.stillConnected());
+}
+
+using namespace elden::compute;
+static void verify(bool quant,unsigned n,unsigned m,unsigned k,unsigned scalar) {
+    unsigned stride=quant?k/32*34:k*2;
+    Layout l={int(k),1,stride,stride*m,stride*m,1,0,scalar,k*scalar,n*k*scalar,n*k*scalar,int(m),int(n),1,1,0};
+    std::vector<uint8_t> weights(m*stride), inputs(n*k*scalar);
+    std::vector<float> y(m*n,1);
+    Span w{weights.data(),weights.size()},x{inputs.data(),inputs.size()},out{y.data(),y.size()*4};
+    Product p{};
+    auto accept=[&] {return plan(l,w,x,out,(n+31)/32,(m+63)/64,p);};
+    assert(accept() && p.gpuColumns>p.first && p.gpuColumns<m);
+    --w.bytes; assert(!accept()); ++w.bytes;
+    out.base=x.base; assert(!accept()); out.base=y.data();
+    l.repeat2=2; assert(!accept()); l.repeat2=1;
+    l.depth=-1; assert(!accept()); l.depth=k;
+    assert(!plan(l,w,x,out,0,1,p));
+    assert(accept());
+    auto b=std::make_unique<Scratch>();
+    for (unsigned i=0;i<n*k;i++) {
+        float z=float(int(i%51)-25)*0.125f;
+        Half h=z;
+        if (scalar==4) memcpy(inputs.data()+i*4,&z,4);
+        else memcpy(inputs.data()+i*2,&h,2);
+    }
+    auto value=[](unsigned row,unsigned col){return int((row+7*col)%251)-125;};
+    for (unsigned r=p.first;r<m;r++) for (unsigned t=0;t<k;t++) {
+        Half v=Half(value(r,t)*0.015625f);
+        auto dst=weights.data()+r*stride;
+        if (!quant) memcpy(dst+2*t,&v,2);
+        else {
+            dst+=34*(t/32);
+            Half scale=0.015625f;
+            memcpy(dst,&scale,2);
+            dst[2+t%32]=uint8_t(value(r,t));
+        }
+    }
+    for (unsigned base=0;base<k;base+=tile) {
+        assert(b->pack(p,base));
+        for (unsigned t=0;t<tile;t++) {
+            for (unsigned r=0;r<height;r++) {
+                unsigned ix=((r/32)*32+t/32)*1024+64*(r%32/2)+2*(t%32)+r%2;
+                float want=r<n && t+base<k ? float(int((r*k+t+base)%51)-25)*0.125f : 0;
+                assert(float(b->input[ix])==want);
+            }
+            for (unsigned c=0;c<tile;c++) {
+                unsigned ix=((c/32)*32+t/32)*1024+64*(t%32/2)+2*(c%32)+t%2;
+                float want=c+p.first<m && t+base<k ? value(c+p.first,t+base)*0.015625f : 0;
+                assert(float(b->weight[ix])==want);
+            }
+        }
+        std::fill_n(b->output,height*tile,Half(1));
+        assert(b->collect(p,base!=0));
+    }
+    float result=(k+tile-1)/tile;
+    std::fill(y.begin(),y.end(),result);
+    double err,maxDiff;
+    assert(b->compare(p,true,err,maxDiff) && err==0);
+    y[p.first]+=1;
+    assert(!b->compare(p,false,err,maxDiff));
+    y[p.first]=result;
+    for (unsigned i=0;i<n;i++) std::fill(y.begin()+i*m+p.gpuColumns,y.begin()+(i+1)*m,0);
+    assert(b->compare(p,false,err,maxDiff));
+    assert(!b->compare(p,true,err,maxDiff));
+    b->publish(p);
+    for (float z:y) assert(z==result);
+    std::fill(y.begin(),y.end(),-256);
+    for (unsigned i=0;i<n;i++) for (unsigned j=p.first;j<m;j++) {
+        Half v=Half(value(i,j));
+        b->output[index(i,j-p.first)]=v;
+        if (j<p.gpuColumns) y[i*m+j]=float(v);
+    }
+    assert(b->finitePanel() && b->compare(p,false,err,maxDiff,true) && !err);
+    assert(!b->compare(p,true,err,maxDiff,true));
+    b->direct(p);
+    assert(b->compare(p,true,err,maxDiff,true) && !err);
+    for (unsigned i=0;i<n;i++) for (unsigned j=0;j<m;j++)
+        assert(y[i*m+j]==(j<p.first ? -256 : value(i,j)));
+    // An invalid value outside the overlap must be rejected before publication.
+    b->output[index(n-1,m-1-p.first)]=Half(NAN);
+    assert(!b->finitePanel());
+    std::vector<float> second(n*m);
+    Product q=p;
+    q.y=reinterpret_cast<uint8_t *>(second.data());
+    assert(independent(p,q));
+    q.w=p.y;
+    assert(!independent(p,q));
+    q.w=p.w;
+    q.y=p.y+4;
+    assert(!independent(p,q));
+    q.y=reinterpret_cast<uint8_t *>(second.data());
+    q.x+=p.scalar;
+    assert(!independent(p,q));
+    b->output[0]=Half(INFINITY);
+    assert(!b->collect(p,false));
+    memset(inputs.data(),255,4);
+    assert(!b->pack(p,0));
+    printf("PASS dynamic %u x %u x %u, scalar=%u, Q8=%d\n",n,m,k,scalar,quant);
+}
+
+static void timing() {
+    Product p{};
+    p.rows=height; p.columns=3*tile; p.depth=tile; p.gpuColumns=2*tile+group;
+    Balance model{};
+    assert(model.select(p,0));
+    model.sample(p,p.columns,15000,18000);
+    assert(!model.select(p,0) && model.select(p,p.columns) && !model.separate(p,p));
+    model.sample(p,p.columns,15000,60000);
+    for (unsigned i=0;i<31;++i) assert(!model.select(p,p.columns));
+    assert(model.select(p,p.columns));
+    for (unsigned i=0;i<16;++i) model.sample(p,p.columns,15000,4000);
+    assert(model.select(p,0) && model.separate(p,p));
+    Product companion=p;
+    companion.gpuColumns=0;
+    assert(!model.separate(p,companion));
+    p.depth=tile+32;
+    assert(model.readCosts().remote(p)==model.readCosts().packet*2);
+    puts("PASS measured costs, varying load, retry, independent GPU companion");
+}
+
+static void checkQueuePolicy() {
+    assert(setenv("ELDEN_COMPUTE_PROFILE","parallel",1)==0);
+    Product p{};
+    p.rows=height; p.columns=3*tile; p.depth=tile;
+    Balance model{};
+    assert(model.partition(p)==3 && p.gpuColumns==group);
+    model.sample(p,p.columns,15000,1000);
+    assert(model.partition(p)==3 && p.first==0);
+    // Same input, slower service. Moving a whole packet to the GPU
+    // leaves more balanced work than blocking it on three requests.
+    for (int i=0;i<20;i++) model.sample(p,p.columns,15000,3400);
+    assert(model.partition(p)==2 && p.gpuColumns==tile+group);
+    for (int i=0;i<20;i++) model.account(250,180,1400);
+    assert(model.partition(p)==1 && p.gpuColumns==2*tile+group);
+    for (int i=0;i<20;i++) model.account(250,8000,1400);
+    assert(model.partition(p)==0);
+    p.depth=3*tile;
+    Balance longProduct{};
+    assert(longProduct.partition(p)==3 && p.first==2*tile);
+    puts("PASS queue costs, backlog, 3/2/1/0 packets, bounded K splitting");
+}
+
+static void checkVector() {
+    using namespace elden::compute;
+    float original[]={-1,0,2,3},candidate[]={-1,0,2,3};
+    uint64_t stamps[]={10,40,50};
+    std::atomic<int> state{2};
+    VectorDecision policy{};
+    policy.gpuUs=100;
+    policy.wallUs[0]=45;policy.wallUs[1]=112;
+    policy.publish(960,399);
+    assert(policy.choice(960,399)==1 && !policy.choice(992,399) && !policy.choice(960,400));
+    policy.wallUs[0]=175;policy.wallUs[1]=80;
+    policy.publish(960,399);
+    assert(policy.choice(960,399)==2);
+    policy.wallUs[1]=90;
+    policy.publish(960,399);
+    assert(!policy.choice(960,399));
+    Comparison check{&state,reinterpret_cast<uint8_t *>(original),reinterpret_cast<uint8_t *>(candidate),stamps,4,32,2};
+    check.finish();
+    assert(state==1);
+    stamps[2]=71;
+    check.finish();
+    assert(state==-1);
+    stamps[2]=49;
+    candidate[3]=4;
+    check.finish();
+    assert(state==-1);
+    candidate[3]=NAN;
+    check.finish();
+    assert(state==-1);
+    for (unsigned s:{ELDEN_DMA_BEGIN,ELDEN_DMA_EXEC,ELDEN_DMA_STOP,ELDEN_DMA_MEMORY})
+        assert(!eldenInputBytes(s) && !eldenOutputBytes(s));
+}
+
+static void checkPlanes() {
+    constexpr unsigned m=285,n=389,k=160,b=10,a=5;
+    Layout l={k,a,k*a*2,k*2,n*k*a*2,b,0,4,k*b*4,k*4,m*k*b*4,n,m,b/a,1,0};
+    std::vector<uint8_t> w(l.weightVolume),x(l.inputVolume),y(m*n*b*4);
+    Span weights{w.data(),w.size()},input{x.data(),x.size()},out{y.data(),y.size()};
+    Planes planes{};
+    auto ok=[&] {return planeLayout(l,weights,input,out,(m+31)/32,(n+63)/64,b,planes);};
+    assert(ok() && planes.kind()==3);
+    --out.bytes;assert(!ok());++out.bytes;
+    --l.weightPlane;assert(!ok());++l.weightPlane;
+    --l.inputPlane;assert(!ok());++l.inputPlane;
+    --l.repeat2;assert(!ok());++l.repeat2;
+    auto save=out.base;out.base=x.data();assert(!ok());out.base=save;
+    l.weightStride=k*2;l.weightPlane=n*k*2;
+    l.inputStride=k*4;l.inputPlane=m*k*4;
+    assert(ok() && !planes.kind());
+    PlaneCosts costs{};
+    assert(costs.assign(planes) && planes.remote==4 && planes.prefix()==7);
+    costs.observe(planes,true,10000,400,11000);
+    assert(costs.assign(planes) && planes.waves()==3 && planes.width(2)==2);
+    costs.qualified=-1;assert(!costs.assign(planes));
+    Balance scheduler{};
+    Product p{};p.rows=height;p.columns=3*tile;p.depth=tile;
+    scheduler.sample(p,3*tile,15000,1000);
+    auto count=scheduler.partition(p);
+    scheduler.trim(p,count);
+    assert(count==3 && p.first>0 && p.gpuColumns==p.first+group && p.first<tile);
+    puts("PASS plane layout, eligibility, short waves, prefix trimming");
+}
+
+int main() {
+    checkQueuePolicy();
+    checkPlanes();
+    checkVector();
+    timing();
+    checkExchange();
+    verify(true,512,3072,1024,4);
+    verify(true,481,1963,1792,4);
+    verify(false,431,1859,896,2);
+    for(unsigned n:{1024u,1536u,2048u}) checkStripe(n);
+    for(unsigned selector=0;selector<32;++selector) {
+        if (selector<10 || selector>15) {
+            assert(!eldenPanelSide(selector));
+            continue;
+        }
+        unsigned side=1024+512*((selector-10)/2);
+        assert(eldenPanelSide(selector)==side);
+        assert(eldenOutputBytes(selector)==side*side);
+        assert(eldenInputBytes(selector)==side*side*(selector%2?1:3));
+        assert(eldenWeightKey(selector)==(selector&~1u));
+        assert(eldenUsesWeights(selector)==bool(selector%2));
+    }
+}

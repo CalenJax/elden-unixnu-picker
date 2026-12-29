@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// elden-unlock-ctl — Command-line management tool for Lenovo Legion Y700 Gen 4 (TB322FC / elden)
+// Liquid Glass PIN & 3x3 Pattern Touch Lockscreen.
+
+#import <Foundation/Foundation.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <dlfcn.h>
+#include <termios.h>
+#include <readpassphrase.h>
+#include <sysexits.h>
+#include <unistd.h>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "EldenUnlockCore.h"
+#include "EldenUnlockSystem.h"
+#include "../EldenLockSwitch.h"
+
+using namespace elden_unlock;
+using namespace elden_unlock_sys;
+
+namespace {
+
+void usage() {
+    fprintf(stderr,
+        "elden-unlock-ctl — Lenovo Legion Y700 Gen 4 (elden) PIN & 3x3 Pattern Unlock CLI\n"
+        "Usage:\n"
+        "  elden-unlock-ctl status\n"
+        "  elden-unlock-ctl backup-authdb\n"
+        "  elden-unlock-ctl setup-pattern <user> --interactive\n"
+        "  elden-unlock-ctl setup-pin <user> <pin> [--password <pw> | --password-stdin]\n"
+        "  elden-unlock-ctl setup-pattern <user> <pattern> [--password <pw> | --password-stdin]\n"
+        "  elden-unlock-ctl verify-pin <pin>\n"
+        "  elden-unlock-ctl verify-pattern <pattern>\n"
+        "  elden-unlock-ctl set-prefs [--default-mode pin|pattern] [--handedness center|left|right] [--hide-pattern 0|1]\n"
+        "  elden-unlock-ctl reset-lockout\n"
+        "  elden-unlock-ctl enable-authdb [--keep-autologin]\n"
+        "  elden-unlock-ctl disable-authdb [--enable-autologin [user]]\n"
+        "  elden-unlock-ctl autologin <on|off> [user]\n"
+        "  elden-unlock-ctl lock | switch\n"
+        "  elden-unlock-ctl rescue-native-lock\n");
+}
+
+bool readPasswordArg(int argc, char **argv, int startIdx, std::string &outPass) {
+    for (int i = startIdx; i < argc; ++i) {
+        if (strcmp(argv[i], "--password") == 0 && i + 1 < argc) {
+            outPass = argv[i + 1];
+            return true;
+        }
+        if (strcmp(argv[i], "--password-stdin") == 0) {
+            if (std::getline(std::cin, outPass)) {
+                while (!outPass.empty() && (outPass.back() == '\r' || outPass.back() == '\n')) outPass.pop_back();
+                return !outPass.empty();
+            }
+            return false;
+        }
+    }
+    if (isatty(STDIN_FILENO)) {
+        fprintf(stderr, "Enter macOS login password: ");
+        fflush(stderr);
+        struct termios oldt = {}, newt = {};
+        tcgetattr(STDIN_FILENO, &oldt);
+        newt = oldt;
+        newt.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        tcsetattr(STDIN_FILENO, TCSANOW, &newt);
+        bool ok = static_cast<bool>(std::getline(std::cin, outPass));
+        tcsetattr(STDIN_FILENO, TCSANOW, &oldt);
+        fprintf(stderr, "\n");
+        return ok && !outPass.empty();
+    }
+    return false;
+}
+
+bool requireRoot(const char *cmd) {
+    if (getuid() != 0) {
+        fprintf(stderr, "FAIL: '%s' requires root (run with sudo)\n", cmd);
+        return false;
+    }
+    return true;
+}
+
+// Match EldenStatus.isSoleDesktop() when recovering a previous submission.
+bool isSoleDesktop() {
+    io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+    if (!root) return false;
+    id users = CFBridgingRelease(IORegistryEntryCreateCFProperty(root, CFSTR("IOConsoleUsers"), nullptr, 0));
+    IOObjectRelease(root);
+    if (![users isKindOfClass:NSArray.class] || [users count] != 1) return false;
+    NSDictionary *user = [users firstObject];
+    return [user isKindOfClass:NSDictionary.class] &&
+           [user[(__bridge NSString *)kCGSessionUserIDKey] isEqual:@(geteuid())] &&
+           [user[(__bridge NSString *)kCGSessionOnConsoleKey] isEqual:@YES];
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 2) { usage(); return 2; }
+    std::string cmd = argv[1];
+
+    if (cmd == "lock" || cmd == "switch" || cmd == "rescue-native-lock") {
+        const bool rescueOnly = (cmd == "rescue-native-lock");
+        // The bridge invokes this as the desktop user. Recheck console ownership
+        // under the same lock used by EldenStatus, including the prelock fallback.
+        struct SwitchGate {
+            int fd = eldenTryLockSwitch();
+            ~SwitchGate() { if (fd >= 0) close(fd); }
+        } gate;
+        if (gate.fd < 0) {
+            if (errno == EWOULDBLOCK) {
+                fprintf(stderr, "BUSY: login switch gate held\n");
+                return EX_TEMPFAIL;
+            }
+            perror("FAIL: login switch lock");
+            return 1;
+        }
+        void *h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/A/login", RTLD_LAZY);
+        typedef void (*VoidFn)(void);
+        VoidFn fn = h ? reinterpret_cast<VoidFn>(dlsym(h, "SACSwitchToLoginWindow")) : nullptr;
+        if (!fn) {
+            fprintf(stderr, "FAIL: SACSwitchToLoginWindow unavailable\n");
+            return 1;
+        }
+        @autoreleasepool {
+            NSDictionary *sess = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+            NSNumber *onConsole = sess ? sess[(__bridge NSString *)kCGSessionOnConsoleKey] : nil;
+            if (!onConsole) return EX_TEMPFAIL;
+            if (!onConsole.boolValue) {
+                eldenFinishSwitch(gate.fd);
+                printf("SKIP: already off-console (lock/login screen active)\n");
+                return 0;
+            }
+            if (CGDisplayIsAsleep(CGMainDisplayID())) {
+                printf("SKIP: main display is asleep\n");
+                return 0;
+            }
+            NSNumber *screenLocked = sess[@"CGSSessionScreenIsLocked"];
+            if (rescueOnly && !screenLocked.boolValue) {
+                printf("SKIP: session is not on native screen lock\n");
+                return 0;
+            }
+            const bool recovery = eldenSwitchPending(gate.fd) && screenLocked.boolValue && isSoleDesktop();
+            if (!eldenBeginSwitch(gate.fd, recovery)) {
+                fprintf(stderr, "BUSY: prior login handoff unresolved\n");
+                return EX_TEMPFAIL;
+            }
+        }
+        fn();
+        // Returning from SAC only confirms submission. Keep the lock through the
+        // asynchronous handoff, bounded by the same 3 s window as EldenStatus.
+        for (int i = 0; i < 60; ++i) {
+            @autoreleasepool {
+                NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+                NSNumber *active = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+                if (active && !active.boolValue) {
+                    eldenFinishSwitch(gate.fd);
+                    printf("OK: login handoff completed\n");
+                    return 0;
+                }
+            }
+            usleep(50000);
+        }
+        fprintf(stderr, "PENDING: login handoff not confirmed\n");
+        return EX_TEMPFAIL;
+    }
+
+    if (cmd == "backup-authdb") {
+        if (!requireRoot("backup-authdb")) return 1;
+        std::string err;
+        if (!ensureAuthDbBackup(err)) {
+            fprintf(stderr, "FAIL: backup-authdb: %s\n", err.c_str());
+            return 1;
+        }
+        printf("PASS: Stock AuthorizationDB backed up under %s\n", kBackupDir);
+        return 0;
+    }
+
+    if (cmd == "status") {
+        if (!requireRoot("status")) return 1;
+        VaultEnvelope env;
+        bool vaultExists = (access(kVaultPath, F_OK) == 0);
+        bool vaultOk = vaultExists && loadVault(env);
+        LockoutState lst = loadLockout();
+        LockoutDecision dec = evaluateLockout(lst, static_cast<int64_t>(std::time(nullptr)));
+        DisplayAlignState dst;
+        bool dstPresent = loadDisplayState(dst);
+        std::string fallbackUser = kDefaultUser;
+        std::string autoUser;
+        if (getAutoLoginUser(autoUser)) fallbackUser = autoUser;
+        bool hasBackup = (access((std::string(kBackupDir) + "/system.login.console.plist").c_str(), R_OK) == 0);
+
+        printf("{\n"
+               "  \"authdbEnabled\": %s,\n"
+               "  \"authdbBackupPresent\": %s,\n"
+               "  \"autoLoginEnabled\": %s,\n"
+               "  \"devAutoLoginBootArg\": %s,\n"
+               "  \"bootAutoLoginDone\": %s,\n"
+               "  \"vaultPresent\": %s,\n"
+               "  \"vaultCorrupt\": %s,\n"
+               "  \"username\": \"%s\",\n"
+               "  \"pinEnabled\": %s,\n"
+               "  \"pinLength\": %u,\n"
+               "  \"patternEnabled\": %s,\n"
+               "  \"defaultMode\": \"%s\",\n"
+               "  \"handedness\": \"%s\",\n"
+               "  \"hidePattern\": %s,\n"
+               "  \"failCount\": %u,\n"
+               "  \"cooldownRemaining\": %u,\n"
+               "  \"triesUntilNextLock\": %u,\n"
+               "  \"forceNativePassword\": %s,\n"
+               "  \"displayStatePresent\": %s,\n"
+               "  \"displayRotationDeg\": %u,\n"
+               "  \"displayScaleMilli\": %u\n"
+               "}\n",
+               isAuthDbEnabled() ? "true" : "false",
+               hasBackup ? "true" : "false",
+               isAutoLoginEnabled() ? "true" : "false",
+               isDevAutoLoginBootArgEnabled() ? "true" : "false",
+               hasBootAutoLoginMarker() ? "true" : "false",
+               vaultOk ? "true" : "false",
+               (vaultExists && !vaultOk) ? "true" : "false",
+               vaultOk ? env.username.c_str() : fallbackUser.c_str(),
+               (vaultOk && env.pinSlot.enabled) ? "true" : "false",
+               (vaultOk && env.pinSlot.enabled) ? env.pinSlot.pinLength : 4u,
+               (vaultOk && env.patternSlot.enabled) ? "true" : "false",
+               vaultOk ? env.defaultMode.c_str() : "pin",
+               vaultOk ? env.handedness.c_str() : "center",
+               (vaultOk && env.hidePattern) ? "true" : "false",
+               dec.failCount, dec.cooldownRemaining, dec.triesUntilNextLock,
+               dec.forceNativePassword ? "true" : "false",
+               dstPresent ? "true" : "false",
+               dstPresent ? dst.rotationDeg : 0u,
+               dstPresent ? dst.scaleMilli : kDefaultScaleMilli);
+        return 0;
+    }
+
+    if (cmd == "setup-pin" || cmd == "setup-pattern") {
+        if (!requireRoot(cmd.c_str())) return 1;
+        if (argc < 4) { usage(); return 2; }
+        std::string user = argv[2];
+        std::string rawSecret = argv[3];
+        const bool interactive = cmd == "setup-pattern" && rawSecret == "--interactive";
+        if (interactive) {
+            if (argc != 4 || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 2;
+            if (isAuthDbEnabled() || access(kVaultPath, F_OK) == 0) {
+                fprintf(stderr, "已存在解锁配置。首次录入向导不会覆盖它。\n");
+                return 1;
+            }
+            fprintf(stderr, "按划过顺序输入 4–9 个不同的编号，跨过的中点会自动加入。输入不会显示。\n\n  0   1   2\n  3   4   5\n  6   7   8\n\n");
+            auto capture = [](const char *prompt, std::string &out) {
+                char buf[64] = {};
+                bool ok = readpassphrase(prompt, buf, sizeof(buf), RPP_REQUIRE_TTY) != nullptr;
+                std::vector<uint8_t> raw, norm;
+                std::string input(buf);
+                secureZero(buf, sizeof(buf));
+                ok = ok && input.size() >= 4 && input.size() <= 9 &&
+                     input.find_first_not_of("012345678") == std::string::npos &&
+                     parsePatternString(input, raw) && normalizePattern(raw, norm);
+                for (size_t i=0; i<input.size(); ++i)
+                    if (input.find(input[i]) != i) ok = false;
+                if (ok) out = patternToCanonicalString(norm);
+                secureZeroString(input);
+                return ok;
+            };
+            std::string confirm;
+            if (!capture("输入图案编号：", rawSecret) ||
+                !capture("再次输入图案：", confirm) || confirm != rawSecret) {
+                secureZeroString(rawSecret);
+                secureZeroString(confirm);
+                fprintf(stderr, "格式不正确或两次图案不同。未保存。\n");
+                return 2;
+            }
+            secureZeroString(confirm);
+        }
+        std::string pass;
+        if (!readPasswordArg(argc, argv, 4, pass)) {
+            fprintf(stderr, "FAIL: macOS login password required\n");
+            return 1;
+        }
+        if (!verifyMacOSPassword(user, pass)) {
+            secureZeroString(pass);
+            secureZeroString(rawSecret);
+            fprintf(stderr, "FAIL: OpenDirectory rejected password for user '%s'\n", user.c_str());
+            return 1;
+        }
+        std::string hwUuid = getHardwareUuid();
+        if (hwUuid.empty()) {
+            secureZeroString(pass);
+            secureZeroString(rawSecret);
+            fprintf(stderr, "FAIL: could not read IOPlatformUUID\n");
+            return 1;
+        }
+        VaultEnvelope env;
+        if (!loadVault(env)) env = VaultEnvelope{};
+        env.username = user;
+
+        uint8_t salt[kSaltLen], iv[kIvLen];
+        if (!randomBytes(salt, sizeof(salt)) || !randomBytes(iv, sizeof(iv))) {
+            secureZeroString(pass);
+            secureZeroString(rawSecret);
+            fprintf(stderr, "FAIL: CSPRNG failed\n");
+            return 1;
+        }
+
+        bool ok = false;
+        if (cmd == "setup-pin") {
+            std::string norm;
+            if (!normalizePin(rawSecret, norm)) {
+                secureZeroString(pass);
+                secureZeroString(rawSecret);
+                fprintf(stderr, "FAIL: PIN must be 4-8 digits\n");
+                return 1;
+            }
+            ok = encryptSlot(norm, pass, user, hwUuid, "pin", salt, iv, kDefaultPbkdf2Iters, env.pinSlot);
+            env.pinSlot.pinLength = static_cast<uint32_t>(norm.size());
+            if (!env.patternSlot.enabled) env.defaultMode = "pin";
+            secureZeroString(norm);
+        } else {
+            std::vector<uint8_t> rawNodes, normNodes;
+            if (!parsePatternString(rawSecret, rawNodes) || !normalizePattern(rawNodes, normNodes)) {
+                secureZeroString(pass);
+                secureZeroString(rawSecret);
+                fprintf(stderr, "FAIL: pattern must contain >=4 unique 3x3 nodes (0..8)\n");
+                return 1;
+            }
+            std::string canonical = patternToCanonicalString(normNodes);
+            ok = encryptSlot(canonical, pass, user, hwUuid, "pattern", salt, iv, kDefaultPbkdf2Iters, env.patternSlot);
+            if (interactive && ok) {
+                std::string checked;
+                ok = decryptSlot(env.patternSlot, canonical, user, hwUuid, env.version, "pattern", checked) && checked == pass;
+                secureZeroString(checked);
+            }
+            if (!env.pinSlot.enabled) env.defaultMode = "pattern";
+            secureZeroString(canonical);
+        }
+        secureZeroString(pass);
+        secureZeroString(rawSecret);
+
+        if (!ok || !saveVault(env)) {
+            fprintf(stderr, "FAIL: failed to save encrypted vault\n");
+            return 1;
+        }
+        LockoutState lst = loadLockout();
+        recordSuccessfulAuth(lst, static_cast<int64_t>(std::time(nullptr)));
+        saveLockout(lst);
+        printf("PASS: %s configured for user '%s' (0600 root:wheel, PBKDF2=%u iters, AES-256-GCM)\n",
+               cmd.c_str(), user.c_str(), kDefaultPbkdf2Iters);
+        return 0;
+    }
+
+    if (cmd == "verify-pin" || cmd == "verify-pattern") {
+        if (!requireRoot(cmd.c_str())) return 1;
+        if (argc < 3) { usage(); return 2; }
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        LockoutState lst = loadLockout();
+        LockoutDecision pre = evaluateLockout(lst, now);
+        if (!pre.allowed) {
+            printf("LOCKED_OUT: failCount=%u cooldownRemaining=%us forceNative=%d\n",
+                   pre.failCount, pre.cooldownRemaining, (int)pre.forceNativePassword);
+            return 3;
+        }
+        VaultEnvelope env;
+        if (!loadVault(env)) { fprintf(stderr, "FAIL: vault missing or corrupt\n"); return 1; }
+        std::string hwUuid = getHardwareUuid();
+        std::string canonical;
+        const VaultSlot *slot = nullptr;
+        const char *slotName = nullptr;
+        if (cmd == "verify-pin") {
+            if (!normalizePin(argv[2], canonical)) { fprintf(stderr, "FAIL: invalid PIN format\n"); return 2; }
+            slot = &env.pinSlot;
+            slotName = "pin";
+        } else {
+            std::vector<uint8_t> rawNodes, normNodes;
+            if (!parsePatternString(argv[2], rawNodes) || !normalizePattern(rawNodes, normNodes)) {
+                fprintf(stderr, "FAIL: invalid pattern format\n");
+                return 2;
+            }
+            canonical = patternToCanonicalString(normNodes);
+            slot = &env.patternSlot;
+            slotName = "pattern";
+        }
+        std::string plainPass;
+        bool ok = decryptSlot(*slot, canonical, env.username, hwUuid, env.version, slotName, plainPass);
+        secureZeroString(canonical);
+        if (!ok) {
+            LockoutDecision after = recordFailedAttempt(lst, now);
+            saveLockout(lst);
+            printf("DENIED: failCount=%u cooldownRemaining=%us triesUntilNextLock=%u forceNative=%d\n",
+                   after.failCount, after.cooldownRemaining, after.triesUntilNextLock, (int)after.forceNativePassword);
+            return 1;
+        }
+        bool odOk = verifyMacOSPassword(env.username, plainPass);
+        secureZeroString(plainPass);
+        if (!odOk) {
+            printf("PASSWORD_CHANGED: vault decrypted OK but macOS login password changed\n");
+            return 4;
+        }
+        recordSuccessfulAuth(lst, now);
+        saveLockout(lst);
+        printf("PASS: %s verified + OpenDirectory match for user '%s'\n", cmd.c_str(), env.username.c_str());
+        return 0;
+    }
+
+    if (cmd == "set-prefs") {
+        if (!requireRoot("set-prefs")) return 1;
+        VaultEnvelope env;
+        if (!loadVault(env)) { fprintf(stderr, "FAIL: vault missing\n"); return 1; }
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--default-mode") == 0 && i + 1 < argc) {
+                std::string m = argv[++i];
+                if (m == "pin" || m == "pattern") env.defaultMode = m;
+            } else if (strcmp(argv[i], "--handedness") == 0 && i + 1 < argc) {
+                std::string h = argv[++i];
+                if (h == "center" || h == "left" || h == "right") env.handedness = h;
+            } else if (strcmp(argv[i], "--hide-pattern") == 0 && i + 1 < argc) {
+                env.hidePattern = (strcmp(argv[++i], "1") == 0);
+            }
+        }
+        if (!saveVault(env)) { fprintf(stderr, "FAIL: saveVault failed\n"); return 1; }
+        printf("PASS: prefs updated (defaultMode=%s handedness=%s hidePattern=%d)\n",
+               env.defaultMode.c_str(), env.handedness.c_str(), (int)env.hidePattern);
+        return 0;
+    }
+
+    if (cmd == "reset-lockout") {
+        if (!requireRoot("reset-lockout")) return 1;
+        LockoutState lst;
+        recordSuccessfulAuth(lst, static_cast<int64_t>(std::time(nullptr)));
+        if (!saveLockout(lst)) { fprintf(stderr, "FAIL: saveLockout failed\n"); return 1; }
+        printf("PASS: lockout state reset\n");
+        return 0;
+    }
+
+    if (cmd == "enable-authdb") {
+        if (!requireRoot("enable-authdb")) return 1;
+        bool keepAuto = false;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--keep-autologin") == 0) keepAuto = true;
+        }
+        std::string err;
+        if (!enableAuthDb(err)) {
+            fprintf(stderr, "FAIL: enable-authdb: %s\n", err.c_str());
+            return 1;
+        }
+        if (keepAuto) {
+            VaultEnvelope env;
+            std::string u = loadVault(env) ? env.username : kDefaultUser;
+            (void)setAutoLogin(true, u);
+        }
+        printf("PASS: system.login.console updated to %s (autoLogin %s)\n",
+               kPluginMechanism, keepAuto ? "kept ON" : "disabled");
+        return 0;
+    }
+
+    if (cmd == "disable-authdb") {
+        if (!requireRoot("disable-authdb")) return 1;
+        bool reAuto = false;
+        std::string user = kDefaultUser;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--enable-autologin") == 0) {
+                reAuto = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') user = argv[++i];
+            }
+        }
+        std::string err;
+        if (!disableAuthDb(reAuto, err, user)) {
+            fprintf(stderr, "FAIL: disable-authdb: %s\n", err.c_str());
+            return 1;
+        }
+        printf("PASS: AuthorizationDB restored to stock (autoLogin=%d user=%s)\n", (int)reAuto, user.c_str());
+        return 0;
+    }
+
+    if (cmd == "autologin") {
+        if (!requireRoot("autologin")) return 1;
+        if (argc < 3) { usage(); return 2; }
+        bool on = (strcmp(argv[2], "on") == 0);
+        std::string user = (argc >= 4) ? argv[3] : kDefaultUser;
+        if (!setAutoLogin(on, user)) {
+            fprintf(stderr, "FAIL: autologin toggle failed\n");
+            return 1;
+        }
+        printf("PASS: autoLogin=%s (%s)\n", on ? "on" : "off", user.c_str());
+        return 0;
+    }
+
+    usage();
+    return 2;
+}

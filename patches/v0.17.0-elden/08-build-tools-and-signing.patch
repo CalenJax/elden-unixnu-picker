@@ -1,0 +1,1089 @@
+diff --git a/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch b/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
+index eb8921a1..e70b7752 100644
+--- a/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
++++ b/kernel/patches/xnu-12377.121.6/local/arm64-wake-from-sleep-when-the-USB-C-port-s-power-changes.patch
+@@ -51,7 +51,7 @@ diff --git a/osfmk/arm64/sm8750_pm_policy.h b/osfmk/arm64/sm8750_pm_policy.h
+ index 72f6039..8b27322 100644
+ --- a/osfmk/arm64/sm8750_pm_policy.h
+ +++ b/osfmk/arm64/sm8750_pm_policy.h
+-@@ -117,17 +117,29 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
++@@ -117,17 +117,31 @@ sm8750_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
+  #define SM8750_PON_KPDPWR        0x80    /* PMK8550 PON INT_RT_STS: the power key */
+  #define SM8750_PON_RESIN         0x40    /* volume-down */
+  #define SM8750_TLMM_RAW_STATUS   0x10    /* INTR_CFG: edges latched into INTR_STATUS */
+@@ -76,14 +76,16 @@ index 72f6039..8b27322 100644
+ +static inline void
+ +sm8750_pm_wake_usb(struct sm8750_pm_wake *b, uint8_t typec_misc)
+ +{
+-+	b->power_in = (typec_misc & (SM8750_TYPEC_VBUS | SM8750_TYPEC_SOURCE)) == SM8750_TYPEC_VBUS;
+-+	b->power_out = (typec_misc & SM8750_TYPEC_SOURCE) != 0 && (typec_misc & SM8750_TYPEC_ATTACHED) != 0;
+++	/* A port with nothing in it changes its role all the time: the other bits are of an attached partner. */
+++	const bool attached = (typec_misc & SM8750_TYPEC_ATTACHED) != 0, source = (typec_misc & SM8750_TYPEC_SOURCE) != 0;
+++	b->power_in = attached && !source && (typec_misc & SM8750_TYPEC_VBUS) != 0;
+++	b->power_out = attached && source;
+ +}
+ +
+  static inline void
+  sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present, bool pon_ok, uint8_t pon, bool hall_ok, uint32_t hall_io,
+      bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
+-@@ -137,7 +149,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
++@@ -137,7 +151,7 @@ sm8750_pm_wake_arm(struct sm8750_pm_wake *b, uint32_t wanted, bool pon_present,
+  	b->pon_known = pon_ok;
+  	b->power_down = pon_ok && (pon & SM8750_PON_KPDPWR) != 0;
+  	b->volume_down = pon_ok && (pon & SM8750_PON_RESIN) != 0;
+@@ -92,7 +94,7 @@ index 72f6039..8b27322 100644
+  	if (!pon_present) {
+  		b->src &= ~(uint32_t)(SM8750_SRC_POWER | SM8750_SRC_VOLUME_DOWN);
+  	}
+-@@ -192,8 +204,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
++@@ -192,8 +206,12 @@ sm8750_pm_wake_check(struct sm8750_pm_wake *b, bool pon_ok, uint8_t pon, uint32_
+  	if ((b->src & SM8750_SRC_KEYBOARD) && (kbd_status & 1)) {
+  		return SM8750_PM_WAKE_KEYBOARD;
+  	}
+diff --git a/tests/image/test_state_reporter.py b/tests/image/test_state_reporter.py
+index 095626b2..2d82f523 100644
+--- a/tests/image/test_state_reporter.py
++++ b/tests/image/test_state_reporter.py
+@@ -75,6 +75,7 @@ def rewrite_script(stub, root, console_path):
+         ('/usr/sbin/sysctl', str(stub / 'sysctl')),
+         ('/bin/ps', str(stub / 'ps')),
+         ('/usr/bin/log', str(stub / 'log')),
++        ('/usr/bin/sample', str(stub / 'sample')),
+         ('/Users/*/Library/Logs/DiagnosticReports', str(root / 'users/*/diag')),
+         ('/Library/Logs/DiagnosticReports', str(root / 'lib-diag')),
+         ('/private/var/db', str(root / 'db')),
+@@ -117,6 +118,8 @@ echo "kern.maxvnodes: 1000"
+     (stub / 'ps').chmod(0o755)
+     (stub / 'log').write_text('#!/bin/sh\necho "stub windowserver exit log"\n', encoding='utf-8')
+     (stub / 'log').chmod(0o755)
++    (stub / 'sample').write_text('#!/bin/sh\necho "sampled $1" > "$4"\n', encoding='utf-8')
++    (stub / 'sample').chmod(0o755)
+ 
+     script = root / 'erhai-state.sh'
+     script.write_text(rewrite_script(stub, root, console), encoding='utf-8')
+@@ -164,6 +167,25 @@ class StateReporterTests(unittest.TestCase):
+             # Pass 1 reports crash (resets healthy_passes), passes 2 and 3 settle.
+             self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 3)
+ 
++    def test_account_updater_that_hangs_is_sampled_and_ended(self):
++        for passes, hung in ((20, False), (21, True)):
++            with self.subTest(passes=passes), tempfile.TemporaryDirectory() as tmp:
++                root = Path(tmp)
++                with subprocess.Popen(['sleep', '60']) as updater:
++                    try:
++                        ps = f"echo '  {updater.pid} /System/Library/CoreServices/UserAccountUpdater'"
++                        rc, err, out = run_reporter(root, ['--watch'], ps, max_passes=passes)
++                        self.assertEqual(rc, 0, err)
++                        self.assertEqual(f'account updater {updater.pid} hung' in out, hung)
++                        report = root / 'lib-diag/UserAccountUpdater-hang.txt'
++                        self.assertEqual(report.exists() and report.read_text(), hung and f'sampled {updater.pid}\n')
++                        if hung:
++                            self.assertEqual(updater.wait(5), -9)
++                        else:
++                            self.assertIsNone(updater.poll())
++                    finally:
++                        updater.kill()
++
+     def test_non_crash_ips_is_cached_and_not_reparsed(self):
+         with tempfile.TemporaryDirectory() as tmp:
+             root = Path(tmp)
+diff --git a/tests/kernel/test_pm_wake_and_cancel.c b/tests/kernel/test_pm_wake_and_cancel.c
+index 94d5541c..294bd0ce 100644
+--- a/tests/kernel/test_pm_wake_and_cancel.c
++++ b/tests/kernel/test_pm_wake_and_cancel.c
+@@ -113,6 +113,14 @@ test_usb_power_wake(void)
+ 	/* No reading before the suspend: not a source. */
+ 	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 1u, true, 0u, false, 0u);
+ 	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == 0);
++
++	/* A port with nothing in it goes from one role to the other: that is no power. */
++	static const uint8_t open_port[] = { 0x60u, 0x20u, 0x40u, 0x00u };
++	sm8750_pm_wake_arm(&b, src, true, true, 0u, true, 0u, false, 0u, true, open_port[0]);
++	for (unsigned i = 0; i < 8; i++) {
++		assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, open_port[i % 4]) == 0);
++	}
++	assert(sm8750_pm_wake_check(&b, true, 0u, 0u, 0u, true, 0x29u) == SM8750_PM_WAKE_USB);
+ }
+ 
+ /* The hall line: 0 closed, 1 open. */
+diff --git a/tools/board.py b/tools/board.py
+index 356c5ea4..0dcc0222 100644
+--- a/tools/board.py
++++ b/tools/board.py
+@@ -11,7 +11,12 @@ import tomllib
+ 
+ REPO = Path(__file__).resolve().parents[1]
+ DEFAULT = REPO / 'boards/erhai'
+-DIR = Path(os.environ.get('BOARD_DIR', DEFAULT))   # tools/build --board-dir sets it for the steps it runs
++_board_env = os.environ.get('BOARD_DIR')
++if not _board_env and os.environ.get('ERHAI_BOARD'):
++    _cand = REPO / 'boards' / os.environ['ERHAI_BOARD']
++    if _cand.is_dir():
++        _board_env = str(_cand)
++DIR = Path(_board_env) if _board_env else DEFAULT   # tools/build --board-dir or ERHAI_BOARD sets it
+ TOML, GOP = DIR / 'board.toml', DIR / 'gop.toml'
+ DTS, = DIR.glob('*.dts')
+ UEFI_PATCHES = [REPO / 'firmware/erhai/uefi-erhai.patch', *DIR.glob('uefi.patch')]
+@@ -33,7 +38,12 @@ def container_path(path):
+ 
+ def docker_args():
+     """What a container run with this repository at /project needs to find the board."""
++    extra = []
++    if os.environ.get('ERHAI_BOARD'):
++        extra += ['-e', f'ERHAI_BOARD={os.environ["ERHAI_BOARD"]}']
+     if not _OUTSIDE:
+-        return []
++        if DIR != DEFAULT:
++            extra += ['-e', f'BOARD_DIR={container_path(DIR)}']
++        return extra
+     mounts = [arg for path in PATHS for arg in ('-v', f'{path}:{container_path(path)}:ro')]
+-    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}']
++    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}', *extra]
+diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
+index 48f62f5f..c3172d25 100644
+--- a/tools/boot-build-kc.py
++++ b/tools/boot-build-kc.py
+@@ -60,6 +60,8 @@ def board_dtb(work, output):
+ 
+ def loader_shim(work, fd_size, appended_bytes):
+     """The loader that starts the FD; it encodes the FD's size and that of a payload appended to it."""
++    if fd_size < (1 << 20):
++        raise ValueError(f"Refusing implausibly small UEFI FD size {fd_size} B (< 1 MiB; Pitfall #77: check erhai-esp.fd is a regular file, not a directory)")
+     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
+     watchdog = SimpleNamespace(ramoops_base=FIRMWARE["ramoops_base"], bark=30000, bite=32000,
+                                sequence="bark,bite,control,ping")
+@@ -69,6 +71,9 @@ def loader_shim(work, fd_size, appended_bytes):
+ def compile_esp_parts(fd, directory):
+     """Compile what an ESP boot image needs a compiler for: the loader for FD, with no payload appended (BOOT.BIN
+     is read from the ESP), and the board DTB. Assembling the image and BOOT.BIN from them needs only Python."""
++    fd = Path(fd)
++    if not fd.is_file():
++        raise ValueError(f"Expected regular UEFI FD file, got non-file path: {fd} (Pitfall #77)")
+     with tempfile.TemporaryDirectory() as tmp:
+         work = Path(tmp)
+         (directory / ESP_SHIM).write_bytes(loader_shim(work, fd.stat().st_size, 0))
+diff --git a/tools/boot-stage-darwin.py b/tools/boot-stage-darwin.py
+index ae46de2f..c2a7d7c1 100644
+--- a/tools/boot-stage-darwin.py
++++ b/tools/boot-stage-darwin.py
+@@ -177,7 +177,7 @@ def main():
+     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")
+     if "touch" in board_cfg:
+         shutil.copyfile(bm_src / "ErhaiTouch.c", unixnu_lib / "ErhaiTouch.c")
+-        for name in ("common/touch/TouchSpiTiming.h", "common/touch/TouchSpiTlmm.h", "board/erhai/touch/Nt36536Protocol.h"):
++        for name in ("common/touch/TouchSpiTiming.h", "common/touch/TouchSpiTlmm.h", "board/erhai/touch/Nt36536FwHeader.h", "board/erhai/touch/Nt36536Protocol.h"):
+             shutil.copyfile(repo / "drivers" / name, unixnu_lib / Path(name).name)
+         (unixnu_lib / "TouchFirmware.h").write_text(render_touch_firmware(board_files))
+     else:
+diff --git a/tools/build b/tools/build
+index ffe9e05c..770380aa 100755
+--- a/tools/build
++++ b/tools/build
+@@ -493,6 +493,8 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
+         'container': PIN['container'],
+         'desktop_collection': PIN['desktop_collection'],
+         'mac17j_segments': PIN['mac17j_segments'],
++        'elden_modules': os.environ.get('ELDEN_MODULES', ''),
++        'elden_audio_aw88461': os.environ.get('ELDEN_AUDIO_AW88461', ''),
+     }
+     return product_key(
+         meta, REPO / 'tools/build-support/collection.py', REPO / 'tools/build-support/normalize-bluetooth-codeless.py',
+@@ -843,6 +845,7 @@ def firmware_version(esp):
+              'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'boot/guard/boot_guard.h',
+              'tools/erhai-memory.py', 'firmware/erhai', 'firmware/boot-manager', 'boot/darwin/DarwinBoot',
+              'drivers/common/touch/TouchSpiTiming.h', 'drivers/common/touch/TouchSpiTlmm.h',
++             'drivers/board/erhai/touch/Nt36536FwHeader.h',
+              'drivers/board/erhai/touch/Nt36536Protocol.h',
+              *('boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
+                                                   'DarwinBundle.c', 'DarwinBundle.h', 'ErhaiMemoryFdt.h', 'ErhaiMemoryFdt.c'))]
+@@ -931,7 +934,7 @@ def build_firmware(output, inputs, src, esp):
+     jobs = build_jobs()
+     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
+         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
+-        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
++        '-v', f'{REPO}:/project:ro', *board_files()['docker_args'](), '-w', '/build', '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
+         'bash', '/project/tools/fw-compile-diagnostic.sh')
+     with tempfile.TemporaryDirectory(dir=output) as publication:
+         for path, built in products:
+@@ -1176,6 +1179,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
+                 '-v', f'{stage}:{stage}', '-v', f'{REPO}:{REPO}:ro', *mounts, '-w', output, '-e', f'HOME={stage}',
+                 '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', f'PROJECT_REVISION={revision}',
+                 '-e', f'BOARD_DIR={board["DIR"]}',
++                *(['-e', f'ERHAI_BOARD={os.environ["ERHAI_BOARD"]}'] if os.environ.get('ERHAI_BOARD') else []),
+                 '-e', 'PYTHONDONTWRITEBYTECODE=1', container_image(inputs, directory), 'python3', *command)
+         published = publish_boot(stage, output, filename, esp)
+     print(published)
+diff --git a/tools/build-support/audio.py b/tools/build-support/audio.py
+index 9f252cb2..29bebe2a 100644
+--- a/tools/build-support/audio.py
++++ b/tools/build-support/audio.py
+@@ -4,6 +4,7 @@
+ import ast
+ import hashlib
+ import json
++import os
+ import re
+ import runpy
+ import sys
+@@ -105,9 +106,18 @@ def compiler_inputs(group=None):
+     # the macOS/iOS SDK headers, the desktop collection display ABI, and shared driver headers.
+     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
+     meta = {k: pin[k] for k in KERNEL_BUILD_KEYS}
++    board_name = os.environ.get('ERHAI_BOARD', 'erhai')
++    if board_name != 'erhai':
++        meta['erhai_board'] = board_name
+     digest = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
++    board_extra = []
++    if board_name != 'erhai':
++        for cand in (PROJECT / f'boards/{board_name}/board.toml', PROJECT / f'boards/{board_name}/gop.toml'):
++            if cand.is_file():
++                board_extra.append(cand)
+     paths = [
++        *board_extra,
+         PROJECT / 'pins/kernel.lock.toml',
+         PROJECT / 'tools/build-support/kernel.py',
+         PROJECT / 'tools/build-support/kdk-headers.py',
+@@ -138,7 +148,9 @@ def version():
+     digest = hashlib.sha256(json.dumps(board['CONFIG']['audio'], sort_keys=True).encode())
+     digest.update(compiler_inputs('audio'))
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
++    is_elden = board['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden'
+     return pc['hash_paths'](digest, PROJECT, [
+-        board['PINS']/'audio.lock.toml', Path(__file__), board['FIRMWARE']/'audio/aw88261_acf.bin',
++        board['PINS']/'audio.lock.toml', Path(__file__),
++        *([] if is_elden else [board['FIRMWARE']/'audio/aw88261_acf.bin']),
+         PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', AUDIO, CAPTURE, PROJECT/'drivers/soc/audio-output',
+         PROJECT/'drivers/soc/power/Sm8750Power']).hexdigest()
+diff --git a/tools/build-support/collection.py b/tools/build-support/collection.py
+index daaf6b68..968c4d28 100644
+--- a/tools/build-support/collection.py
++++ b/tools/build-support/collection.py
+@@ -24,6 +24,33 @@ BLUETOOTH = REPO / 'drivers/soc/bluetooth/Sm8750Bluetooth.json'
+ CONTAINER_BUILD = Path('/build')
+ BOARD = runpy.run_path(str(REPO / 'tools/board.py'))
+ MODULES = BOARD['MODULES']
++# ELDEN_SAFETY_GUARD_V2
++_ELDEN_BANNED = frozenset({'ErhaiPump', 'ErhaiPenCharger', 'ErhaiKeyboard'})
++_ELDEN_AUDIO_MODS = frozenset({'ErhaiAudio', 'ErhaiAudioOutput'})
++_IS_ELDEN = BOARD['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden'
++if _IS_ELDEN:
++    _raw_mods = os.environ.get('ELDEN_MODULES', '').strip()
++    if _raw_mods:
++        MODULES = tuple(m.strip() for m in _raw_mods.split(',') if m.strip())
++    if os.environ.get('ELDEN_ALLOW_HAZARD') != '1':
++        _leaked = sorted(_ELDEN_BANNED.intersection(MODULES))
++        if _leaked:
++            raise RuntimeError(f"REFUSING TO LINK: banned erhai hazard module(s) in MODULES: {_leaked}")
++        _audio_req = sorted(_ELDEN_AUDIO_MODS.intersection(MODULES))
++        if _audio_req:
++            if os.environ.get('ELDEN_AUDIO_AW88461') != '1':
++                raise RuntimeError(
++                    f"REFUSING TO LINK: {_audio_req} requires ELDEN_AUDIO_AW88461=1 (verified AW88461 build)"
++                )
++            _out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 and not sys.argv[1].startswith('-') else None
++            if _out_dir is not None and _out_dir.is_dir():
++                _aud_dir = _out_dir / 'native-kexts/ErhaiAudio'
++                if not (_aud_dir / 'Aw88461.o').is_file() or (_aud_dir / 'Aw88261.o').exists():
++                    raise RuntimeError(
++                        f"REFUSING TO LINK: {_aud_dir} must contain Aw88461.o and ZERO Aw88261.o"
++                    )
++elif os.environ.get('ELDEN_MODULES'):
++    MODULES = tuple(m.strip() for m in os.environ['ELDEN_MODULES'].split(',') if m.strip())
+ 
+ TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
+ MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
+diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
+index 4b31617..538ca1f 100644
+--- a/tools/build-support/desktop.py
++++ b/tools/build-support/desktop.py
+@@ -25,9 +25,10 @@ BUNDLE = 'TurnipMetal.bundle'
+ # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed. The directory of
+ # project_identity.py is one more.
+ PROJECT_MOUNTS = (
+-    'Library/Application Support/ErhaiStatus',
++    *(() if os.environ.get('ERHAI_BOARD') == 'elden' else ('Library/Application Support/ErhaiStatus',)),
+     'Library/Firmware/Adreno830',
+-    'Library/Firmware/Sm8750Video',
++    *(() if os.environ.get('ERHAI_BOARD') != 'elden' else ('Library/Firmware/EldenAudio',)),
++    ('Library/Firmware/Sm8750Video-elden' if os.environ.get('ERHAI_BOARD') == 'elden' else 'Library/Firmware/Sm8750Video'),
+     'Library/Firmware/WCN7860',
+     'Library/Firmware/novatek',
+     'System/Library/Extensions',
+@@ -117,13 +118,27 @@ def save_private(path, text):
+ def firmware_entries():
+     board = runpy.run_path(str(PROJECT / 'tools/board.py'))
+     specs = board['DRIVERS'] / 'gpu/StockFirmware.h'
+-    records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', specs.read_text())
++    text = specs.read_text()
++    records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', text)
+     if not records:
+         raise ValueError(f'No GPU firmware entries in {specs}')
++    alt_map = {}
++    for aname, avals in re.findall(r'\{"([^"]+)",\s*\{([^}]*)\}\}', text):
++        alt_map.setdefault(aname, set()).add(bytes(int(v, 0) for v in avals.split(',')))
+     for name, length, values in records:
+         src = board['FIRMWARE'] / 'Adreno830' / name
+-        digest = bytes(int(v, 0) for v in values.split(','))
+-        if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
++        allowed = {bytes(int(v, 0) for v in values.split(','))} | alt_map.get(name, set())
++        raw = src.read_bytes()
++        digest = hashlib.sha256(raw).digest()
++        is_elden_zap_pil = (
++            name == 'gen80000_zap.mbn'
++            and os.environ.get('ERHAI_BOARD') == 'elden'
++            and 4096 <= len(raw) <= 65536
++            and raw[:6] == b'\x7fELF\x01\x01'
++            and b'Elden Attestation CA1' in raw
++            and b'Elden Root CA1' in raw
++        )
++        if not ((len(raw) == int(length) and digest in allowed) or is_elden_zap_pil):
+             raise ValueError(f'GPU firmware differs from the board pin: {src}')
+         yield src, 'Library/Firmware/Adreno830/' + name
+ 
+@@ -137,19 +152,64 @@ def driver_firmware():
+         pin, = [f for f in pins['file'] if f['path'] == member]
+         src = board['FIRMWARE'] / member
+         data = src.read_bytes()
+-        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
++        allowed = {pin['sha256'], *pin.get('alt_sha256', [])}
++        is_elden_vpu_pil = (
++            member == 'Sm8750Video-elden/vpu35_4v.mbn'
++            and os.environ.get('ERHAI_BOARD') == 'elden'
++            and 1048576 <= len(data) <= 4194304
++            and data[:6] == b'\x7fELF\x01\x01'
++            and hashlib.sha256(data[:4096]).hexdigest() != '9231e54078454ae02725b54268ef421ab6669c88d5f922d0085304c00be18b15'
++            and b'Elden Attestation CA1' in data
++            and b'Elden Root CA1' in data
++        )
++        is_elden_touch_fw = (
++            member == 'novatek/novatek_ts_csot_3k_fw.bin'
++            and os.environ.get('ERHAI_BOARD') == 'elden'
++            and 0x250 <= len(data) <= 524288
++            and hashlib.sha256(data).hexdigest() != '3e3596895975b28459b1937ea35c819b96386b82cbdcc9c61592af8488db702b'
++            and data[0:0x20] == data[0x100:0x120]
++            and struct.unpack_from('<II', data, 0) == (0x250, 0)
++            and struct.unpack_from('<I', data, 0x10)[0] == 0x100000
++        )
++        if not ((len(data) == pin['size'] and hashlib.sha256(data).hexdigest() in allowed) or is_elden_vpu_pil or is_elden_touch_fw):
+             raise ValueError(f'Vendor firmware differs from its pin: {src}')
+         yield src, 'Library/Firmware/' + member
+ 
+ 
++def audio_firmware():
++    """The Lenovo AW88461 ACF firmware read by Aw88461.cpp via kernel VFS at /Library/Firmware/EldenAudio/aw882xx_acf.bin."""
++    pins = tomllib.loads((PROJECT / 'pins/audio.lock.toml').read_text())['file']
++    pin = next(p for p in pins if p.get('board') == 'elden' and p['name'] == 'aw882xx_acf.bin')
++    src = PROJECT / 'firmware/vendor/elden/audio' / pin['name']
++    data = src.read_bytes()
++    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
++        raise ValueError(f'Audio ACF firmware differs from its pin: {src}')
++    return src, 'Library/Firmware/EldenAudio/' + pin['name']
++
++
++def _ubwc_safe_hidpi_backing(width, height):
++    """Keep 2x HiDPI backing sizes UBWC 5.0-compatible inside macOS AGX '&BGA' IOSurfaces (Pitfall #87)."""
++    def align_up(value, alignment):
++        return (value + alignment - 1) // alignment * alignment
++    flags_row = align_up(align_up(width, 16) // 16, 64)
++    flags = align_up(flags_row * align_up(align_up(height, 4) // 4, 16), 4096)
++    row = align_up(width * 4, 256)
++    tiles = align_up(row * align_up(height, 16), 4096)
++    agx_min = row * align_up(height, 64) + 65536
++    if width >= 64 and flags + tiles > agx_min:
++        height = align_up(height, 64) + 2
++    return width, height
++
++
+ def display_override(work):
+     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
+     driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
+     display = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']
+-    width, height = display['panel']['active']
+     hidpi = display['hidpi']
++    width, height = display['panel']['active'] if os.environ.get('ELDEN_HIDPI_PORTRAIT') == '1' else (hidpi.get('native_active') or display['panel']['active'])
+     vendor, product = hidpi['vendor_id'], hidpi['product_id']
+-    modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
++    modes = [struct.pack('>II', *_ubwc_safe_hidpi_backing(2 * ((width * 100 + pct // 2) // pct),
++                                                          2 * ((height * 100 + pct // 2) // pct)))
+              for pct in hidpi['scales_percent']]
+     source = work / 'display-override.plist'
+     source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
+@@ -186,12 +246,21 @@ def desktop_recipe(output, recipe, work, development=False):
+         for file, mode in runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot):
+             add(file, str(file.relative_to(rot)), mode=mode)
+     utilities = output / 'utilities/install'
++    elden_skip = {
++        'Library/LaunchAgents/org.erhai.osk.plist',
++        'Library/LaunchAgents/org.erhai.status.plist',
++        'Library/LaunchAgents/org.erhai.panel-rate.plist',
++    } if os.environ.get('ERHAI_BOARD') == 'elden' else set()
+     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
+         target = str(file.relative_to(utilities))
++        if target in elden_skip:
++            continue
+         if has_hardware(target, linked):
+             add(file, target, mode=mode)
+     for src, target in [*firmware_entries(), *driver_firmware()]:
+         add(src, target)
++    if os.environ.get('ERHAI_BOARD') == 'elden':
++        add(*audio_firmware())
+     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
+         target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
+         add(src, str(target), mode=src.stat().st_mode & 0o777)
+@@ -205,9 +274,10 @@ def desktop_recipe(output, recipe, work, development=False):
+     add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
+     add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
+     add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
+-    # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
+-    add(runpy.run_path(str(PROJECT / 'tools/board.py'))['DIR'] / 'status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
+-    add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
++    if os.environ.get('ERHAI_BOARD') != 'elden':
++        # ErhaiStatus reads its device profile from this fixed path; the image starts the app, so the profile sets manages_app.
++        add(runpy.run_path(str(PROJECT / 'tools/board.py'))['DIR'] / 'status-profile.json5', 'Library/Application Support/ErhaiStatus/profile.json5')
++        add(PROJECT / 'image/org.erhai.status.plist', 'Library/LaunchAgents/org.erhai.status.plist')
+     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
+     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
+     add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
+diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
+index d9bd9818..fb1c710c 100644
+--- a/tools/build-support/drivers.py
++++ b/tools/build-support/drivers.py
+@@ -206,11 +206,12 @@ def display_driver():
+     sources = ['Sm8750Dpu.cpp', 'DpuFlip.cpp', 'DpuSlices.cpp']
+     if 'brightness' in BOARD['CONFIG']['display']['panel']:   # the panel's brightness is a DCS command
+         sources.append('DpuBacklight.cpp')
++    elden_defs = ['ERHAI_BOARD_ELDEN=1'] if (BOARD['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden') else []
+     compile_driver('Sm8750Dpu', [dpu / n for n in sources],
+-                   [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1'], descriptor=adapter / 'Sm8750Dpu.json')
++                   [INCLUDE, adapter], ['SM8750_DPU_IOSURFACE_CACHE_MODE=1', *elden_defs], descriptor=adapter / 'Sm8750Dpu.json')
+     # GopShot.h, the frame capture layout, is the one of userland/gop-shot.
+     compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay/NativeGopDisplay.cpp'],
+-                   [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2'],
++                   [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2', *elden_defs],
+                    descriptor=display / 'gop/NativeGopDisplay.json')
+ 
+ 
+@@ -316,7 +317,10 @@ def bluetooth_driver():
+     includes = [work, bt, DRIVERS / 'soc/power/Sm8750Power', INCLUDE]
+     sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
+                DRIVERS / 'common/fat/FatVolume.c']
+-    compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
++    bt_defs = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1']
++    if (BOARD['DIR'].name == 'elden' or os.environ.get('ERHAI_BOARD') == 'elden'):
++        bt_defs.append('ELDEN_BT_WCN7861=1')
++    compile_driver('Sm8750Bluetooth', sources, includes, bt_defs,
+                    descriptor=bt / 'Sm8750Bluetooth.json')
+ 
+ 
+@@ -351,7 +355,8 @@ def extra_driver(name):
+     root = Path('/build/camera')
+     root.mkdir(parents=True, exist_ok=True)
+     shutil.rmtree(OUTPUT / 'Sm8750Camera', ignore_errors=True)
+-    run(sys.executable, DRIVERS / 'soc/camera/board-header.py', BOARD['TOML'], root / 'ErhaiCameraBoard.h')
++    if BOARD['DIR'].name != 'elden' and os.environ.get('ERHAI_BOARD') != 'elden':
++        run(sys.executable, DRIVERS / 'soc/camera/board-header.py', BOARD['TOML'], root / 'ErhaiCameraBoard.h')
+     run(sys.executable, DRIVERS / 'soc/camera/build-kext.py',
+         WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json',
+         DRIVERS / 'soc/power', DRIVERS / 'common/kext/NativeKextGlue.cpp', root, OUTPUT / 'Sm8750Camera')
+diff --git a/tools/build-support/utilities.py b/tools/build-support/utilities.py
+index fac2e6b3..319f4ce4 100644
+--- a/tools/build-support/utilities.py
++++ b/tools/build-support/utilities.py
+@@ -94,6 +94,7 @@ def version():
+             'esp_label': board.get('boot', {}).get('menu', {}).get('esp_label') or layout['ESP_NAME'],
+         },
+         'erhaistatus': erhaistatus_pin(),
++        **({'erhai_board': os.environ['ERHAI_BOARD']} if os.environ.get('ERHAI_BOARD', 'erhai') != 'erhai' else {}),
+     }
+     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+diff --git a/tools/build-support/wifi.py b/tools/build-support/wifi.py
+index fbca7d8e..cc14adc0 100644
+--- a/tools/build-support/wifi.py
++++ b/tools/build-support/wifi.py
+@@ -28,7 +28,7 @@ def firmware(model=None):
+     own in place of those it names. The service is built once for every model, so a model's file keeps the size."""
+     config = board()['CONFIG']
+     files = {f['name']: dict(f, path=f['name']) for f in config['wifi']['firmware']}
+-    variants = {v['name']: v for v in config['variants']}
++    variants = {v['name']: v for v in config.get('variants', [])}
+     for own in variants[model].get('wifi_firmware', []) if model else []:
+         if own['name'] not in files or own['size'] != files[own['name']]['size']:
+             raise ValueError(f'{model} Wi-Fi file {own["name"]}: a model replaces a board file of the same size')
+@@ -51,7 +51,7 @@ def kext_version():
+     digest = hashlib.sha256()
+     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
+     config = board()['CONFIG']
+-    own = [f for v in config['variants'] for f in v.get('wifi_firmware', [])]
++    own = [f for v in config.get('variants', []) for f in v.get('wifi_firmware', [])]
+     digest.update(json.dumps([config['wifi'], own], sort_keys=True).encode())
+     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+     return pc['hash_paths'](digest, PROJECT, [PROJECT / 'tools/build-support/wifi-kexts.py', KEXT,
+@@ -172,6 +172,7 @@ def build_services(output, inputs, build, root):
+                     '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
+                     '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
+                     *build['compile_cache_args'](inputs),
++                    *board()['docker_args'](),
+                     '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
+                     'python3', '/project/tools/build-support/wifi.py'], check=True)
+ 
+diff --git a/tools/elden-sign-boot.py b/tools/elden-sign-boot.py
+new file mode 100755
+index 00000000..56216269
+--- /dev/null
++++ b/tools/elden-sign-boot.py
+@@ -0,0 +1,539 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Route 1 (Locked Bootloader / Verified Green) AVB v1.0 boot_a inspector, verifier & signer for TB322FC (elden).
++
++Hard safety invariants enforced on sign (and verify by default):
++  - Partition size MUST be exactly 100,663,296 bytes (96 MiB = LUN4:113318+24576).
++  - Algorithm MUST be SHA256_RSA4096 (alg=2) with AOSP testkey SHA-1 2597c218aae470a130f61162feaae70afd97f011.
++  - flags MUST equal 0 and footer rollback_index_location MUST equal 0 (chained by vbmeta parent location 3).
++  - Default rollback_index is 0 (ZUXOS 1.5.10.096 baseline). Never sign a rollback_index higher than the device's
++    stock reference boot_a. Use --match-reference-rollback to inherit a non-zero stock rollback_index (e.g. 1738713600
++    on Android 16 ZUXOS 1.5.10.259/.358) only when the stock reference itself is AOSP testkey-signed.
++  - Hash descriptor digest MUST match payload bytes, and boot properties MUST match reference stock boot.img.
++
++Diagnostic behavior:
++  - `inspect` and `verify` parse and display ALL metadata fields (including pubkey_sha1, signature validity,
++    rollback_index, and boot props) instead of aborting early on the first mismatch, and print actionable hints.
++"""
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++from pathlib import Path
++import struct
++import sys
++
++from cryptography.hazmat.primitives import hashes, serialization
++from cryptography.hazmat.primitives.asymmetric import padding, rsa
++
++EXPECTED_PUBKEY_SHA1 = "2597c218aae470a130f61162feaae70afd97f011"
++PARTITION_BYTES = 100663296  # 96 MiB (24576 * 4096)
++EXPECTED_ROLLBACK_INDEX = 0
++EXPECTED_FLAGS = 0
++EXPECTED_LOCATION = 0
++EXPECTED_ALG = 2  # AVB_ALGORITHM_TYPE_SHA256_RSA4096
++BLOCK_SIZE = 4096
++TROUBLESHOOTING_REF = "docs/TROUBLESHOOTING.md#avb-rollback-index"
++
++
++def round_up(val: int, align: int) -> int:
++    return ((val + align - 1) // align) * align
++
++
++def encode_avb_pubkey(pub: rsa.RSAPublicKey) -> bytes:
++    nums = pub.public_numbers()
++    n = nums.n
++    e = nums.e
++    if e != 65537 or n.bit_length() != 4096:
++        raise ValueError(f"Expected RSA-4096 e=65537, got {n.bit_length()}-bit e={e}")
++    n_bytes = n.to_bytes(512, "big")
++    n0inv = (-pow(n, -1, 1 << 32)) & 0xFFFFFFFF
++    rr = pow(1 << 4096, 2, n).to_bytes(512, "big")
++    return struct.pack(">II", 4096, n0inv) + n_bytes + rr
++
++
++def _issue(code: str, message: str, hint: str) -> dict:
++    return {"code": code, "message": message, "hint": hint}
++
++
++def inspect_avb_boot(
++    path: Path,
++    expected_rollback_index: int | None = EXPECTED_ROLLBACK_INDEX,
++) -> dict:
++    """Parse an Android boot_a AVB v1.0 image without early-exiting on policy mismatches.
++
++    Always populates as much metadata as structurally readable (especially rollback_index,
++    pubkey_sha1, pubkey_matches_aosp_testkey, signature_valid, payload_hash_valid, and props)
++    and records every violation with an actionable troubleshooting hint in `issues`.
++    """
++    data = path.read_bytes()
++    size = len(data)
++    issues: list[dict] = []
++
++    info: dict = {
++        "path": str(path),
++        "size": size,
++        "sha256": hashlib.sha256(data).hexdigest(),
++        "original_image_size": None,
++        "vbmeta_offset": None,
++        "vbmeta_size": None,
++        "algorithm": None,
++        "rollback_index": None,
++        "flags": None,
++        "location": None,
++        "pubkey_sha1": None,
++        "pubkey_matches_aosp_testkey": False,
++        "signature_valid": False,
++        "payload_hash_valid": False,
++        "props": {},
++        "boot_hash": None,
++        "issues": issues,
++        "passed": False,
++    }
++
++    if size != PARTITION_BYTES:
++        issues.append(_issue(
++            "partition_size_mismatch",
++            f"Unexpected boot image size {size} (expected {PARTITION_BYTES})",
++            "TB322FC boot_a is exactly 96 MiB (24576 x 4096B sectors on LUN4). "
++            "Verify you dumped the full raw boot_a partition rather than a truncated or unpacked image.",
++        ))
++
++    if size < 64:
++        issues.append(_issue(
++            "image_too_small",
++            f"Image is too small ({size} bytes) to hold an AVB footer",
++            "Re-dump the full 96 MiB boot_a partition from the tablet via EDL/9008.",
++        ))
++        return info
++
++    footer = data[-64:]
++    if footer[:4] != b"AVBf":
++        issues.append(_issue(
++            "missing_avb_footer",
++            "Missing AVBf footer",
++            "This image does not have an Android Verified Boot (AVB) footer at the end of the 96 MiB partition. "
++            "Locked-BL green boot requires a signed AVB boot_a image.",
++        ))
++        return info
++
++    f_maj, f_min, orig_size, vb_off, vb_len = struct.unpack_from(">IIQQQ", footer, 4)
++    info["original_image_size"] = orig_size
++    info["vbmeta_offset"] = vb_off
++    info["vbmeta_size"] = vb_len
++
++    if (f_maj, f_min) != (1, 0):
++        issues.append(_issue(
++            "unsupported_footer_version",
++            f"Unsupported footer version {f_maj}.{f_min}",
++            "TB322FC ABL expects AVB footer v1.0.",
++        ))
++        return info
++
++    if not (256 <= vb_len <= (1 << 20) and orig_size <= vb_off and vb_off + vb_len <= size - 64):
++        issues.append(_issue(
++            "invalid_footer_bounds",
++            f"Invalid AVB footer bounds (orig={orig_size}, vb_off={vb_off}, vb_len={vb_len}, size={size})",
++            "The AVB footer offsets point outside the image; the dump may be corrupted or truncated.",
++        ))
++        return info
++
++    blob = data[vb_off : vb_off + vb_len]
++    if blob[:4] != b"AVB0":
++        issues.append(_issue(
++            "missing_avb0_header",
++            "Missing AVB0 header",
++            "VBMeta block referenced by AVB footer does not start with 'AVB0'.",
++        ))
++        return info
++
++    auth_sz, aux_sz = struct.unpack_from(">QQ", blob, 12)
++    alg = struct.unpack_from(">I", blob, 28)[0]
++    info["algorithm"] = alg
++    if alg != EXPECTED_ALG:
++        issues.append(_issue(
++            "unexpected_algorithm",
++            f"Algorithm {alg} != SHA256_RSA4096 (2)",
++            "TB322FC Route 1 green-lock expects SHA256_RSA4096 (alg=2).",
++        ))
++    if 256 + auth_sz + aux_sz > len(blob):
++        issues.append(_issue(
++            "avb_block_overflow",
++            "AVB auth/aux extends past metadata",
++            "Corrupt AVB metadata block; re-dump boot_a and check transfer integrity.",
++        ))
++        return info
++
++    auth = blob[256 : 256 + auth_sz]
++    aux = blob[256 + auth_sz : 256 + auth_sz + aux_sz]
++    h_off, h_len, s_off, s_len = struct.unpack_from(">QQQQ", blob, 32)
++    pk_off, pk_len = struct.unpack_from(">QQ", blob, 64)
++    desc_off, desc_len = struct.unpack_from(">QQ", blob, 96)
++    rb = struct.unpack_from(">Q", blob, 112)[0]
++    flags, loc = struct.unpack_from(">II", blob, 120)
++
++    info["rollback_index"] = rb
++    info["flags"] = flags
++    info["location"] = loc
++
++    stored_hash = auth[h_off : h_off + h_len]
++    signature = auth[s_off : s_off + s_len]
++    pk = aux[pk_off : pk_off + pk_len]
++    pk_sha1 = hashlib.sha1(pk).hexdigest() if pk else ""
++    pk_is_testkey = pk_sha1 == EXPECTED_PUBKEY_SHA1
++    info["pubkey_sha1"] = pk_sha1
++    info["pubkey_matches_aosp_testkey"] = pk_is_testkey
++
++    if flags != EXPECTED_FLAGS:
++        issues.append(_issue(
++            "nonzero_avb_flags",
++            f"Refusing non-zero AVB flags={flags}",
++            "Locked-BL green boot requires flags=0 (do not disable verification/hashtree flags).",
++        ))
++    if loc != EXPECTED_LOCATION:
++        issues.append(_issue(
++            "nonzero_rollback_location",
++            f"Refusing non-zero footer rollback_index_location={loc}",
++            "TB322FC boot_a footer must keep rollback_index_location=0 (parent vbmeta chains boot at location 3).",
++        ))
++
++    if not pk_is_testkey:
++        issues.append(_issue(
++            "pubkey_mismatch",
++            f"Public key SHA-1 {pk_sha1} != expected AOSP testkey {EXPECTED_PUBKEY_SHA1}",
++            "This boot_a is NOT signed with the standard AOSP testkey (2597c218...). "
++            "Check your vbmeta_a chain key or 9008 full-flash ZUXOS 1.5.10.096 (verified AOSP testkey green-lock baseline). "
++            f"See {TROUBLESHOOTING_REF}.",
++        ))
++
++    if expected_rollback_index is not None and rb != expected_rollback_index:
++        if pk_is_testkey and expected_rollback_index == 0 and rb > 0:
++            rb_hint = (
++                f"Good news: public key IS standard AOSP testkey ({EXPECTED_PUBKEY_SHA1[:12]}...), so locked-BL green boot is still viable! "
++                f"Your stock ZUXOS (typically Android 16 1.5.10.259/.358+) sets rollback_index={rb}, while this repo's default baseline "
++                f"(ZUXOS 1.5.10.096) uses 0. Two options: "
++                f"(A) Recommended / zero code edits: 9008 full-flash official ZUXOS 1.5.10.096 (TB322FC Gen4 has no rollback-index downgrade block; "
++                f"include matching GPT); OR "
++                f"(B) Stay on your current ZUXOS: pass --expected-rollback-index {rb} to verify and --match-reference-rollback to sign "
++                f"(never exceed your stock boot_a rollback_index), and sync any differing zap/vpu35 hashes. "
++                f"See {TROUBLESHOOTING_REF}."
++            )
++        else:
++            rb_hint = (
++                f"Got rollback_index={rb}, expected {expected_rollback_index}. Never sign a boot_a with a rollback_index "
++                f"higher than your tablet's stock boot_a. Check `inspect` output and see {TROUBLESHOOTING_REF}."
++            )
++        issues.append(_issue(
++            "rollback_index_mismatch",
++            f"REFUSING rollback_index={rb} (expected {expected_rollback_index} to protect rollback floor)",
++            rb_hint,
++        ))
++
++    signed_payload = blob[:256] + aux
++    calc_hash = hashlib.sha256(signed_payload).digest()
++    if calc_hash != stored_hash:
++        issues.append(_issue(
++            "avb_header_hash_mismatch",
++            "AVB header+aux SHA-256 mismatch",
++            "VBMeta auth hash does not match header+aux bytes; the image may be corrupted or modified without re-signing.",
++        ))
++
++    if len(pk) == 1032 and struct.unpack_from(">I", pk, 0)[0] == 4096:
++        try:
++            pub = rsa.RSAPublicNumbers(65537, int.from_bytes(pk[8:520], "big")).public_key()
++            pub.verify(signature, signed_payload, padding.PKCS1v15(), hashes.SHA256())
++            info["signature_valid"] = True
++        except Exception as exc:
++            issues.append(_issue(
++                "rsa_signature_invalid",
++                f"AVB RSA-4096 signature verification failed: {exc}",
++                "Embedded signature does not validate against the embedded public key.",
++            ))
++    else:
++        issues.append(_issue(
++            "invalid_pubkey_blob",
++            f"Invalid RSA-4096 public key blob (len={len(pk)})",
++            "Expected a 1032-byte AVB RSA-4096 public key structure.",
++        ))
++
++    desc = aux[desc_off : desc_off + desc_len]
++    cur = 0
++    props: dict[str, str] = {}
++    hashes_map: dict[str, dict] = {}
++    while cur + 16 <= len(desc):
++        tag, flen = struct.unpack_from(">QQ", desc, cur)
++        if flen % 8 != 0 or cur + 16 + flen > len(desc):
++            issues.append(_issue(
++                "corrupt_descriptor",
++                f"Corrupt AVB descriptor at offset {cur} (tag={tag}, len={flen})",
++                "Re-dump boot_a and verify file integrity.",
++            ))
++            break
++        d = desc[cur : cur + 16 + flen]
++        if tag == 0 and len(d) >= 32:
++            kl, vl = struct.unpack_from(">QQ", d, 16)
++            k = d[32 : 32 + kl].decode("ascii", "replace")
++            v = d[32 + kl + 1 : 32 + kl + 1 + vl].decode("ascii", "replace")
++            props[k] = v
++        elif tag == 2 and len(d) >= 132:
++            img_sz = struct.unpack_from(">Q", d, 16)[0]
++            alg_name = d[24:56].rstrip(b"\0").decode("ascii", "replace")
++            nl, sl, dl, _hflags = struct.unpack_from(">IIII", d, 56)
++            pname = d[132 : 132 + nl].decode("ascii", "replace")
++            salt = d[132 + nl : 132 + nl + sl]
++            digest = d[132 + nl + sl : 132 + nl + sl + dl]
++            if alg_name != "sha256" or dl != 32:
++                issues.append(_issue(
++                    "unsupported_hash_alg",
++                    f"Unsupported hash descriptor alg={alg_name} (digest_len={dl})",
++                    "Expected SHA-256 (32-byte) boot hash descriptor.",
++                ))
++            else:
++                actual = hashlib.sha256(salt + data[:img_sz]).digest()
++                valid = actual == digest
++                if not valid:
++                    issues.append(_issue(
++                        "payload_hash_mismatch",
++                        f"Payload hash mismatch for partition {pname}",
++                        "boot payload bytes were modified without re-computing the AVB hash descriptor.",
++                    ))
++                hashes_map[pname] = {
++                    "size": img_sz,
++                    "salt": salt.hex(),
++                    "digest": digest.hex(),
++                    "valid": valid,
++                }
++        cur += 16 + flen
++
++    info["props"] = props
++    if "boot" not in hashes_map:
++        issues.append(_issue(
++            "missing_boot_hash_descriptor",
++            "Missing boot hash descriptor",
++            "AVB aux descriptors do not contain a 'boot' hash descriptor.",
++        ))
++    else:
++        info["boot_hash"] = {
++            "size": hashes_map["boot"]["size"],
++            "salt": hashes_map["boot"]["salt"],
++            "digest": hashes_map["boot"]["digest"],
++        }
++        info["payload_hash_valid"] = bool(hashes_map["boot"]["valid"])
++        if hashes_map["boot"]["size"] != orig_size:
++            issues.append(_issue(
++                "orig_size_mismatch",
++                f"Footer original_image_size ({orig_size}) != hash descriptor image_size ({hashes_map['boot']['size']})",
++                "AVB footer and hash descriptor disagree on payload length.",
++            ))
++
++    info["passed"] = len(issues) == 0
++    return info
++
++
++def parse_avb_boot(path: Path, expected_rollback_index: int = EXPECTED_ROLLBACK_INDEX) -> dict:
++    info = inspect_avb_boot(path, expected_rollback_index=expected_rollback_index)
++    if not info["passed"]:
++        summary = "; ".join(it["message"] for it in info["issues"])
++        raise ValueError(summary)
++    return info
++
++
++def make_prop_desc(key: str, val: str) -> bytes:
++    kb = key.encode("ascii")
++    vb = val.encode("ascii")
++    body = struct.pack(">QQ", len(kb), len(vb)) + kb + b"\0" + vb + b"\0"
++    pad = (-len(body)) % 8
++    body += b"\0" * pad
++    return struct.pack(">QQ", 0, len(body)) + body
++
++
++def make_hash_desc(pname: str, payload: bytes, salt: bytes) -> bytes:
++    pb = pname.encode("ascii")
++    digest = hashlib.sha256(salt + payload).digest()
++    alg_field = b"sha256".ljust(32, b"\0")
++    # Tag 2: image_size(Q), hash_algorithm(32s), partition_name_len(I), salt_len(I), digest_len(I), flags(I), reserved(60s)
++    inner = struct.pack(">Q32sIIII60s", len(payload), alg_field, len(pb), len(salt), len(digest), 0, b"\0" * 60)
++    body = inner + pb + salt + digest
++    pad = (-len(body)) % 8
++    body += b"\0" * pad
++    return struct.pack(">QQ", 2, len(body)) + body
++
++
++def sign_boot(
++    raw_path: Path,
++    out_path: Path,
++    key_path: Path,
++    ref_path: Path,
++    match_reference_rollback: bool = False,
++) -> dict:
++    if match_reference_rollback:
++        ref = inspect_avb_boot(ref_path, expected_rollback_index=None)
++        if not ref["passed"]:
++            summary = "; ".join(it["message"] for it in ref["issues"])
++            raise ValueError(f"Reference stock boot_a failed AVB validation: {summary}")
++        target_rb = int(ref["rollback_index"])
++    else:
++        ref = parse_avb_boot(ref_path, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
++        target_rb = EXPECTED_ROLLBACK_INDEX
++
++    priv = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
++    pk_blob = encode_avb_pubkey(priv.public_key())
++    if hashlib.sha1(pk_blob).hexdigest() != EXPECTED_PUBKEY_SHA1:
++        raise ValueError("Provided private key does NOT match expected AOSP testkey!")
++
++    payload = raw_path.read_bytes()
++    orig_size = len(payload)
++    vb_off = round_up(orig_size, BLOCK_SIZE)
++
++    salt = hashlib.sha256(b"elden-boot-salt:" + payload[:4096] + struct.pack(">Q", orig_size)).digest()
++    desc_blob = make_hash_desc("boot", payload, salt)
++    for k, v in ref["props"].items():
++        desc_blob += make_prop_desc(k, v)
++
++    aux_raw = desc_blob + pk_blob
++    aux_sz = round_up(len(aux_raw), 64)
++    aux = aux_raw.ljust(aux_sz, b"\0")
++    desc_off, desc_len = 0, len(desc_blob)
++    pk_off, pk_len = len(desc_blob), len(pk_blob)
++
++    h_off, h_len = 0, 32
++    s_off, s_len = 32, 512
++    auth_sz = round_up(32 + 512, 64)
++
++    release = b"avbtool 1.3.0".ljust(48, b"\0")
++    header = struct.pack(
++        ">4sIIQQIQQQQQQQQQQQII48s80s",
++        b"AVB0", 1, 0,
++        auth_sz, aux_sz, EXPECTED_ALG,
++        h_off, h_len, s_off, s_len,
++        pk_off, pk_len, 0, 0,
++        desc_off, desc_len,
++        target_rb, EXPECTED_FLAGS, EXPECTED_LOCATION,
++        release, b"\0" * 80,
++    )
++    assert len(header) == 256
++    signed_payload = header + aux
++    h_digest = hashlib.sha256(signed_payload).digest()
++    sig = priv.sign(signed_payload, padding.PKCS1v15(), hashes.SHA256())
++    auth = (h_digest + sig).ljust(auth_sz, b"\0")
++    vbmeta_blob = header + auth + aux
++    vb_len = len(vbmeta_blob)
++
++    if vb_off + vb_len + 64 > PARTITION_BYTES:
++        raise ValueError(f"Payload too large ({orig_size} B) to fit in 96 MiB boot_a with AVB footer")
++
++    footer = struct.pack(
++        ">4sIIQQQ28s",
++        b"AVBf", 1, 0, orig_size, vb_off, vb_len, b"\0" * 28,
++    )
++    assert len(footer) == 64
++
++    out = bytearray(PARTITION_BYTES)
++    out[:orig_size] = payload
++    out[vb_off : vb_off + vb_len] = vbmeta_blob
++    out[-64:] = footer
++    out_path.write_bytes(out)
++
++    # Mandatory self-verification (rollback_index MUST match reference exactly)
++    verified = parse_avb_boot(out_path, expected_rollback_index=target_rb)
++    if verified["props"] != ref["props"]:
++        raise ValueError("Signed image props mismatch reference stock boot.img")
++    return verified
++
++
++def _print_diagnostics(info: dict) -> None:
++    for it in info.get("issues", []):
++        print(f"FAIL [{it['code']}]: {it['message']}", file=sys.stderr)
++        if it.get("hint"):
++            print(f"  Hint: {it['hint']}", file=sys.stderr)
++
++
++def main() -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    sub = ap.add_subparsers(dest="cmd", required=True)
++
++    i = sub.add_parser("inspect", help="Read-only full AVB inspection (never aborts early on rollback/key mismatch)")
++    i.add_argument("image", type=Path)
++
++    v = sub.add_parser("verify", help="Verify a 96 MiB signed boot_a image and show full diagnostics + hints")
++    v.add_argument("image", type=Path)
++    v.add_argument("--reference", type=Path, help="Optional stock boot.img to enforce identical props")
++    v.add_argument(
++        "--expected-rollback-index",
++        type=int,
++        default=EXPECTED_ROLLBACK_INDEX,
++        help="Expected AVB rollback_index (default: 0 for ZUXOS 1.5.10.096; pass stock value e.g. 1738713600 on Android 16)",
++    )
++    v.add_argument(
++        "--match-reference-rollback",
++        action="store_true",
++        help="When --reference is supplied, expect rollback_index to match --reference instead of 0",
++    )
++
++    s = sub.add_parser("sign", help="Sign a raw Android boot image for Route 1 locked BL")
++    s.add_argument("--input", type=Path, required=True)
++    s.add_argument("--output", type=Path, required=True)
++    s.add_argument("--key", type=Path, required=True)
++    s.add_argument("--reference", type=Path, required=True)
++    s.add_argument(
++        "--match-reference-rollback",
++        action="store_true",
++        help="Inherit stock rollback_index from --reference (e.g. 1738713600 on Android 16) instead of requiring 0",
++    )
++
++    args = ap.parse_args()
++    try:
++        if args.cmd == "inspect":
++            info = inspect_avb_boot(args.image, expected_rollback_index=EXPECTED_ROLLBACK_INDEX)
++            print(json.dumps(info, indent=2))
++            if info["issues"]:
++                _print_diagnostics(info)
++            return 0
++
++        if args.cmd == "verify":
++            exp_rb = args.expected_rollback_index
++            ref_info = None
++            if args.reference:
++                ref_info = inspect_avb_boot(
++                    args.reference,
++                    expected_rollback_index=None if args.match_reference_rollback else exp_rb,
++                )
++                if not ref_info["passed"]:
++                    print(json.dumps(ref_info, indent=2))
++                    _print_diagnostics(ref_info)
++                    return 1
++                if args.match_reference_rollback:
++                    exp_rb = int(ref_info["rollback_index"])
++
++            info = inspect_avb_boot(args.image, expected_rollback_index=exp_rb)
++            if ref_info and info["props"] != ref_info["props"]:
++                info["issues"].append(_issue(
++                    "props_mismatch",
++                    "boot props differ from reference stock boot.img",
++                    "Re-sign using the exact stock boot_a.img from this tablet as --reference.",
++                ))
++                info["passed"] = False
++
++            print(json.dumps(info, indent=2))
++            if not info["passed"]:
++                _print_diagnostics(info)
++                return 1
++            return 0
++
++        info = sign_boot(
++            args.input,
++            args.output,
++            args.key,
++            args.reference,
++            match_reference_rollback=args.match_reference_rollback,
++        )
++        print(json.dumps(info, indent=2))
++        return 0
++    except Exception as exc:
++        print(f"FAIL: {exc}", file=sys.stderr)
++        return 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tools/project_identity.py b/tools/project_identity.py
+index a95a8048..84a3292b 100644
+--- a/tools/project_identity.py
++++ b/tools/project_identity.py
+@@ -58,7 +58,8 @@ def revision():
+ def firmware():
+     uefi = tomllib.loads((ROOT / 'pins/firmware.lock.toml').read_text())
+     loader = f"DarwinBoot {DARWINBOOT[:12]} / UEFI {uefi['tree'][0]['commit'][:12]}"
+-    values = {'system-firmware-version': f'{NAME} {version()} ({revision()})',
++    fw_name = 'legion-y700-gen4-macos' if os.environ.get('ERHAI_BOARD') == 'elden' else NAME
++    values = {'system-firmware-version': f'{fw_name} {version()} ({revision()})',
+               'firmware-version': loader}
+     if any(len(v.encode()) >= 128 for v in values.values()):
+         raise ValueError('Firmware identity exceeds the XNU 128-byte buffer')

@@ -1,0 +1,882 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Selected protocol helpers, tests and SCM changes by snwct, upstream #510,
+# 53c686a6b673e1479d9b1296edbf9a1bf57986ce. See NOTICE.
+diff --git a/drivers/common/include/Sm8750ScmLock.h b/drivers/common/include/Sm8750ScmLock.h
+index 3fe6b23e2..3213aef41 100644
+--- a/drivers/common/include/Sm8750ScmLock.h
++++ b/drivers/common/include/Sm8750ScmLock.h
+@@ -39,6 +39,7 @@ enum {
+     Sm8750ScmTagA830 = 0x41383330u,    // "A830"
+     Sm8750ScmTagPower = 0x504f5752u,   // "POWR"
+     Sm8750ScmTagVideo = 0x56494445u,   // "VIDE"
++    Sm8750ScmTagCdsp = 0x43445350u,    // "CDSP"
+     Sm8750ScmLockDefaultBoundMs = 30000,
+     Sm8750ScmLockReportMs = 1000,
+ };
+diff --git a/drivers/common/scm/Sm8750Scm.c b/drivers/common/scm/Sm8750Scm.c
+index ae08c2b15..ba408c6e8 100644
+--- a/drivers/common/scm/Sm8750Scm.c
++++ b/drivers/common/scm/Sm8750Scm.c
+@@ -202,16 +202,17 @@ static Sm8750ScmStatus judge(const Sm8750SmcResult *r, Policy policy)
+
+ /* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries, 20 times. */
+ static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+-                               Sm8750SmcResult *out, Policy policy)
++                               Sm8750SmcResult *out, Policy policy, unsigned max_count)
+ {
+     Sm8750SmcResult local, *r = out ? out : &local;
+     const unsigned count = arginfo & 0xf;
+     *r = (Sm8750SmcResult){.fid = fid, .arginfo = arginfo};
+-    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > 4 || (count && !args)) {
++    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > max_count || (count && !args)) {
+         r->status = Sm8750ScmArgument;
+         return Sm8750ScmArgument;
+     }
+-    for (unsigned i = 0; i < count; i++)
++    const unsigned reg_count = count > 4 ? 4 : count;
++    for (unsigned i = 0; i < reg_count; i++)
+         r->args[i] = args[i];
+     const Sm8750ScmOps *ops = scm->ops;
+     const uint64_t start = ops->now_us(ops->cookie);
+@@ -256,7 +257,13 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached)
+ Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                               Sm8750SmcResult *out)
+ {
+-    return request(scm, fid, arginfo, args, out, NeedX0);
++    return request(scm, fid, arginfo, args, out, NeedX0, 4);
++}
++
++Sm8750ScmStatus Sm8750ScmCallExt(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t reg_args[4],
++                                 int need_x1_zero, Sm8750SmcResult *out)
++{
++    return request(scm, fid, arginfo, reg_args, out, need_x1_zero ? NeedX0AndX1 : NeedX0, 10);
+ }
+
+ Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+@@ -292,7 +299,7 @@ Sm8750ScmStatus Sm8750ScmIsAvailable(Sm8750Scm *scm, uint32_t svc, uint32_t cmd,
+     const uint64_t args[4] = {0x02000000u | (svc & 0xffu) << 8 | (cmd & 0xffu)};
+     if (available)
+         *available = 0;
+-    const Sm8750ScmStatus s = request(scm, SM8750_SCM_IS_CALL_AVAIL, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0);
++    const Sm8750ScmStatus s = request(scm, SM8750_SCM_IS_CALL_AVAIL, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0, 4);
+     if (!s && available)
+         *available = r->x1 != 0;
+     return s;
+@@ -343,13 +350,13 @@ Sm8750ScmStatus Sm8750ScmWaitqInfo(Sm8750Scm *scm, uint32_t *queues, uint32_t *i
+ Sm8750ScmStatus Sm8750ScmGpuInitRegs(Sm8750Scm *scm, uint32_t gpu_req, Sm8750SmcResult *out)
+ {
+     const uint64_t args[4] = {gpu_req};
+-    return request(scm, SM8750_SCM_GPU_INIT_REGS, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0OrUnsupported);
++    return request(scm, SM8750_SCM_GPU_INIT_REGS, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0OrUnsupported, 4);
+ }
+
+ Sm8750ScmStatus Sm8750ScmSetGpuSmmuAperture(Sm8750Scm *scm, uint32_t context_bank, Sm8750SmcResult *out)
+ {
+     const uint64_t args[4] = {0xffff0000u | (context_bank & 0xffu), 0xffffffffu, 0xffffffffu, 0xffffffffu};
+-    return request(scm, SM8750_SCM_CP_SMMU_APERTURE, SM8750_SCM_ARGS(4, 0, 0, 0, 0), args, out, NeedX0);
++    return request(scm, SM8750_SCM_CP_SMMU_APERTURE, SM8750_SCM_ARGS(4, 0, 0, 0, 0), args, out, NeedX0, 4);
+ }
+
+ Sm8750ScmStatus Sm8750ScmPasIsSupported(Sm8750Scm *scm, uint32_t pas_id, int *supported, Sm8750SmcResult *out)
+@@ -358,7 +365,7 @@ Sm8750ScmStatus Sm8750ScmPasIsSupported(Sm8750Scm *scm, uint32_t pas_id, int *su
+     const uint64_t args[4] = {pas_id};
+     if (supported)
+         *supported = 0;
+-    const Sm8750ScmStatus s = request(scm, SM8750_SCM_PAS_IS_SUPPORTED, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0);
++    const Sm8750ScmStatus s = request(scm, SM8750_SCM_PAS_IS_SUPPORTED, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, r, NeedX0, 4);
+     if (!s && supported)
+         *supported = r->x1 != 0;
+     return s;
+@@ -374,7 +381,7 @@ Sm8750ScmStatus Sm8750ScmPasInitImage(Sm8750Scm *scm, uint32_t pas_id, uint64_t
+     }
+     const uint64_t args[4] = {pas_id, metadata_phys};
+     return request(scm, SM8750_SCM_PAS_INIT_IMAGE, SM8750_SCM_ARGS(2, Sm8750ScmVal, Sm8750ScmRw, 0, 0), args, out,
+-                   NeedX0AndX1);
++                   NeedX0AndX1, 4);
+ }
+
+ Sm8750ScmStatus Sm8750ScmPasMemSetup(Sm8750Scm *scm, uint32_t pas_id, uint64_t phys, uint64_t bytes,
+@@ -386,20 +393,20 @@ Sm8750ScmStatus Sm8750ScmPasMemSetup(Sm8750Scm *scm, uint32_t pas_id, uint64_t p
+         return Sm8750ScmArgument;
+     }
+     const uint64_t args[4] = {pas_id, phys, bytes};
+-    return request(scm, SM8750_SCM_PAS_MEM_SETUP, SM8750_SCM_ARGS(3, 0, 0, 0, 0), args, out, NeedX0AndX1);
++    return request(scm, SM8750_SCM_PAS_MEM_SETUP, SM8750_SCM_ARGS(3, 0, 0, 0, 0), args, out, NeedX0AndX1, 4);
+ }
+
+ Sm8750ScmStatus Sm8750ScmPasAuthAndReset(Sm8750Scm *scm, uint32_t pas_id, Sm8750SmcResult *out)
+ {
+     const uint64_t args[4] = {pas_id};
+-    return request(scm, SM8750_SCM_PAS_AUTH_AND_RESET, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0AndX1);
++    return request(scm, SM8750_SCM_PAS_AUTH_AND_RESET, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0AndX1, 4);
+ }
+
+ Sm8750ScmStatus Sm8750ScmPasSetRemoteState(Sm8750Scm *scm, uint32_t state, uint32_t pas_id, Sm8750SmcResult *out)
+ {
+     /* qcom_scm_pas_set_remote_state: QCOM_SCM_ARGS(2), args {state, id}, "ret ? : res.result[0]". */
+     const uint64_t args[4] = {state, pas_id};
+-    return request(scm, SM8750_SCM_SET_REMOTE_STATE, SM8750_SCM_ARGS(2, 0, 0, 0, 0), args, out, NeedX0AndX1);
++    return request(scm, SM8750_SCM_SET_REMOTE_STATE, SM8750_SCM_ARGS(2, 0, 0, 0, 0), args, out, NeedX0AndX1, 4);
+ }
+
+ void Sm8750ScmWaitqIrq(void *context)
+diff --git a/drivers/common/scm/Sm8750Scm.h b/drivers/common/scm/Sm8750Scm.h
+index 350bc5456..ddb9fabf2 100644
+--- a/drivers/common/scm/Sm8750Scm.h
++++ b/drivers/common/scm/Sm8750Scm.h
+@@ -35,6 +35,9 @@ extern "C" {
+ /* QCOM_SCM_ARGS: argument count in [3:0], the type of argument i in bits [5 + 2i : 4 + 2i]. */
+ #define SM8750_SCM_ARGS(count, t0, t1, t2, t3) \
+     ((uint32_t)(((count) & 0xfu) | ((t0) & 3u) << 4 | ((t1) & 3u) << 6 | ((t2) & 3u) << 8 | ((t3) & 3u) << 10))
++#define SM8750_SCM_ARGS7(t0, t1, t2, t3, t4, t5, t6) \
++    ((uint32_t)(7u | ((t0) & 3u) << 4 | ((t1) & 3u) << 6 | ((t2) & 3u) << 8 | ((t3) & 3u) << 10 | \
++                ((t4) & 3u) << 12 | ((t5) & 3u) << 14 | ((t6) & 3u) << 16))
+
+ enum {
+     Sm8750ScmVal = 0, Sm8750ScmRo = 1, Sm8750ScmRw = 2, Sm8750ScmBufVal = 3,       /* argument types */
+@@ -42,7 +45,8 @@ enum {
+     Sm8750ScmSvcWaitq = 0x24, Sm8750ScmSvcGpu = 0x28,
+     Sm8750ScmBootSetRemoteStateCmd = 0x0a,
+     Sm8750ScmPasInitImageCmd = 0x01, Sm8750ScmPasMemSetupCmd = 0x02, Sm8750ScmPasAuthAndResetCmd = 0x05,
+-    Sm8750ScmPasIsSupportedCmd = 0x07, Sm8750ScmIsCallAvailCmd = 0x01, Sm8750ScmCpSmmuApertureCmd = 0x1b,
++    Sm8750ScmPasIsSupportedCmd = 0x07, Sm8750ScmIsCallAvailCmd = 0x01, Sm8750ScmMpAssignCmd = 0x16,
++    Sm8750ScmCpSmmuApertureCmd = 0x1b,
+     Sm8750ScmWaitqResumeCmd = 0x02, Sm8750ScmWaitqGetWqCtxCmd = 0x03, Sm8750ScmWaitqGetInfoCmd = 0x04,
+     Sm8750ScmGpuInitRegsCmd = 0x01,
+     Sm8750ScmGpuPasId = 13,                                   /* GPU_PAS_ID (the ZAP shader) */
+@@ -53,6 +57,7 @@ enum {
+ };
+ #define SM8750_SCM_GPU_INIT_REGS SM8750_SCM_FID(0, Sm8750ScmSvcGpu, Sm8750ScmGpuInitRegsCmd)          /* 0x42002801 */
+ #define SM8750_SCM_IS_CALL_AVAIL SM8750_SCM_FID(0, Sm8750ScmSvcInfo, Sm8750ScmIsCallAvailCmd)         /* 0x42000601 */
++#define SM8750_SCM_MP_ASSIGN SM8750_SCM_FID(0, Sm8750ScmSvcMp, Sm8750ScmMpAssignCmd)                  /* 0x42000c16 */
+ #define SM8750_SCM_CP_SMMU_APERTURE SM8750_SCM_FID(0, Sm8750ScmSvcMp, Sm8750ScmCpSmmuApertureCmd)     /* 0x42000c1b */
+ #define SM8750_SCM_PAS_INIT_IMAGE SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasInitImageCmd)        /* 0x42000201 */
+ #define SM8750_SCM_PAS_MEM_SETUP SM8750_SCM_FID(0, Sm8750ScmSvcPil, Sm8750ScmPasMemSetupCmd)          /* 0x42000202 */
+@@ -169,6 +174,10 @@ void Sm8750ScmSetIrqAttached(Sm8750Scm *scm, int attached);
+  * Busy: x0[31:0] is EBUSY after the retries; Error: any other nonzero x0. */
+ Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                               Sm8750SmcResult *out);
++/* A yielding call with >4 arguments (Linux __scm_smc_call extended args): reg_args[0..2] hold args[0..2]
++ * and reg_args[3] holds the physical address of the 64-bit extended argument buffer (args[3..]). */
++Sm8750ScmStatus Sm8750ScmCallExt(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t reg_args[4],
++                                 int need_x1_zero, Sm8750SmcResult *out);
+ /* A fast (atomic) call: fid bit 31 set. No lock, no sleep, not recorded in the history. */
+ Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                                   Sm8750SmcResult *out);
+diff --git a/drivers/soc/adsp/ErhaiAdsp.json b/drivers/soc/adsp/ErhaiAdsp.json
+index 7c27e2ff9..b8aa708de 100644
+--- a/drivers/soc/adsp/ErhaiAdsp.json
++++ b/drivers/soc/adsp/ErhaiAdsp.json
+@@ -14,6 +14,7 @@
+     "com.apple.kpi.private": "18.0.0",
+     "com.apple.kpi.unsupported": "18.0.0",
+     "org.erhai.driver.NativeUfs": "1.0.0",
++    "org.erhai.driver.ARMPlatformStandIn": "1.0.0",
+     "org.erhai.driver.Sm8750Gpu": "1.0.0"
+   },
+   "personalities": {
+diff --git a/drivers/soc/power/Sm8750Power/Sm8750CdspSmmu.h b/drivers/soc/power/Sm8750Power/Sm8750CdspSmmu.h
+new file mode 100644
+index 000000000..a21b0300e
+--- /dev/null
++++ b/drivers/soc/power/Sm8750Power/Sm8750CdspSmmu.h
+@@ -0,0 +1,307 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Portable APPS SMMU stage-1 context bank planner, 4 KiB VMSAv8-64 page table
++ * builder, and IOVA bitmap allocator for SM8750 CDSP compute-cb@2.
++ * Hardware facts: sm8750.dtsi remoteproc@32300000/glink-edge/fastrpc/compute-cb@2
++ * (reg = <2>, dma-coherent, stream IDs 0x1962, 0x0c02/mask 0x20, 0x0c42, 0x19c2).
++ * Follows the apps SMMU stage-1 conventions verified by VideoSmmu.h,
++ * WifiSmmuWindow.h, and ErhaiAudio/PcmDma.cpp. */
++#pragma once
++#include <stdint.h>
++#include <string.h>
++#include <SmmuAsid.h>
++
++namespace sm8750cdsp {
++namespace smmu {
++
++constexpr uint32_t kPage = 4096u;
++constexpr uint32_t kIovaBase = 0x40000000u;     /* L1 index 1 in 32-bit input space */
++constexpr uint32_t kL3Tables = 16u;             /* 16 * 2 MiB = 32 MiB contiguous IOVA window */
++constexpr uint32_t kTotalPages = kL3Tables * 512u;
++constexpr uint32_t kWindowBytes = kTotalPages * kPage;
++constexpr uint32_t kTablePages = 2u + kL3Tables; /* 1 L1 + 1 L2 + 16 L3 = 18 pages (72 KiB) */
++constexpr uint32_t kTableBytes = kTablePages * kPage;
++
++/* compute-cb@2: 0x1962 (mask 0), 0x0c02 (mask 0x20 -> 0x0c02, 0x0c22), 0x0c42, 0x19c2. */
++constexpr uint16_t kStreams[] = {0x1962u, 0x0c02u, 0x0c22u, 0x0c42u, 0x19c2u};
++constexpr unsigned kStreamCount = sizeof(kStreams) / sizeof(kStreams[0]);
++
++/* Apps SMMU global and stage-1 context bank registers (ARM SMMUv2). */
++constexpr uint32_t kScr0 = 0x000u, kIdr0 = 0x020u, kIdr1 = 0x024u, kIdr2 = 0x028u;
++constexpr uint32_t kGfsr = 0x048u, kGfsynr0 = 0x050u;
++constexpr uint32_t kTlbiAllNsNh = 0x068u, kTlbGSync = 0x070u, kTlbGStatus = 0x074u;
++constexpr uint32_t smrOffset(unsigned n) { return 0x800u + 4u * n; }
++constexpr uint32_t s2crOffset(unsigned n) { return 0xc00u + 4u * n; }
++constexpr uint32_t cbarOffset(unsigned n) { return 0x1000u + 4u * n; }
++constexpr uint32_t cba2rOffset(unsigned n) { return 0x1800u + 4u * n; }
++
++constexpr uint32_t kCbSctlr = 0x000u, kCbTcr2 = 0x010u, kCbTtbr0Lo = 0x020u, kCbTtbr0Hi = 0x024u;
++constexpr uint32_t kCbTtbr1Lo = 0x028u, kCbTtbr1Hi = 0x02cu, kCbTcr = 0x030u, kCbContextIdr = 0x034u;
++constexpr uint32_t kCbMair0 = 0x038u, kCbMair1 = 0x03cu, kCbFsr = 0x058u, kCbFarLo = 0x060u;
++constexpr uint32_t kCbFarHi = 0x064u, kCbFsynr0 = 0x068u;
++constexpr uint32_t kCbTlbiAll = 0x618u, kCbTlbSync = 0x7f0u, kCbTlbStatus = 0x7f4u;
++
++constexpr uint32_t kIdr0S1ts = 1u << 30, kIdr2Ptfs4k = 1u << 12, kScr0ExidEnable = 1u << 3;
++constexpr uint32_t kSctlrM = 1u << 0;
++constexpr uint32_t kSctlrWindow = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12);
++constexpr uint32_t kSctlrRequired = kSctlrWindow & ~(1u << 12);
++constexpr uint32_t kCbarStage1 = (1u << 16) | (0xfu << 12) | (3u << 8);
++constexpr uint32_t kFsrFaults = 0xc00001feu;
++/* Coherent WB-RWA inner-shareable walks and leaves (compute-cb@2 is dma-coherent). */
++constexpr uint32_t kTcrCoherent = 32u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
++constexpr uint32_t kMair0Coherent = 0xf404ff44u;
++constexpr unsigned kPaBits[6] = {32u, 36u, 40u, 42u, 44u, 48u};
++
++constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
++constexpr uint64_t kDescTable = 3ull;
++constexpr uint64_t kDescPageCoherent =
++    (1ull << 10) | (3ull << 8) | (1ull << 6) | (1ull << 2) | (1ull << 54) | (1ull << 53) | 3ull;
++
++inline uint32_t tcr2For(unsigned pasize) { return (pasize & 7u) | (7u << 15); }
++inline uint32_t ttbrHi(uint64_t pa, unsigned bank) { return uint32_t(pa >> 32) | ((bank & 0xffu) << 16); }
++
++struct Match {
++    unsigned slot = 0;
++    uint32_t oldSmr = 0, oldS2cr = 0, desired = 0;
++};
++
++struct Plan {
++    unsigned groups = 0, banks = 0, pages = 0, bank = ~0u, cb = 0, pasize = 0;
++    unsigned matchCount = 0;
++    Match matches[kStreamCount]{};
++    const char *error = nullptr;
++};
++
++struct Fault {
++    uint32_t fsr = 0, farLo = 0, farHi = 0, fsynr0 = 0, gfsr = 0, gfsynr0 = 0;
++};
++
++inline bool initPageTables(uint64_t *tables, uint64_t tablePa)
++{
++    if (!tables || !tablePa || (tablePa & (kPage - 1)) || ((tablePa + kTableBytes - 1) >> 36)) return false;
++    memset(tables, 0, kTableBytes);
++    uint64_t *l1 = tables;
++    uint64_t *l2 = tables + 512;
++    l1[kIovaBase >> 30] = ((tablePa + kPage) & kOutMask) | kDescTable;
++    for (uint32_t i = 0; i < kL3Tables; ++i)
++        l2[i] = ((tablePa + uint64_t(2u + i) * kPage) & kOutMask) | kDescTable;
++    return true;
++}
++
++inline bool mapPages(uint64_t *tables, uint32_t firstPage, const uint64_t *physAddrs, uint32_t pageCount, unsigned pasize = 1u)
++{
++    if (!tables || !physAddrs || !pageCount || firstPage >= kTotalPages || pageCount > kTotalPages - firstPage) return false;
++    const unsigned bits = pasize > 5u ? 48u : kPaBits[pasize];
++    uint64_t *l3 = tables + 1024;
++    for (uint32_t i = 0; i < pageCount; ++i) {
++        const uint64_t pa = physAddrs[i];
++        if (!pa || (pa & (kPage - 1)) || ((pa + kPage - 1) >> bits)) return false;
++    }
++    for (uint32_t i = 0; i < pageCount; ++i) l3[firstPage + i] = (physAddrs[i] & kOutMask) | kDescPageCoherent;
++    return true;
++}
++
++inline void unmapPages(uint64_t *tables, uint32_t firstPage, uint32_t pageCount)
++{
++    if (!tables || firstPage >= kTotalPages) return;
++    if (pageCount > kTotalPages - firstPage) pageCount = kTotalPages - firstPage;
++    uint64_t *l3 = tables + 1024;
++    for (uint32_t i = 0; i < pageCount; ++i) l3[firstPage + i] = 0;
++}
++
++inline uint64_t walk(const uint64_t *tables, uint64_t tablePa, uint32_t iova)
++{
++    if (!tables) return 0;
++    auto readPage = [&](uint64_t pa) -> const uint64_t * {
++        if (pa < tablePa || pa >= tablePa + kTableBytes || ((pa - tablePa) & (kPage - 1))) return nullptr;
++        return tables + ((pa - tablePa) / sizeof(uint64_t));
++    };
++    const uint64_t d1 = tables[(iova >> 30) & 3u];
++    if ((d1 & 3u) != kDescTable) return 0;
++    const uint64_t *l2 = readPage(d1 & kOutMask);
++    if (!l2) return 0;
++    const uint64_t d2 = l2[(iova >> 21) & 511u];
++    if ((d2 & 3u) != kDescTable) return 0;
++    const uint64_t *l3 = readPage(d2 & kOutMask);
++    if (!l3) return 0;
++    const uint64_t d3 = l3[(iova >> 12) & 511u];
++    if ((d3 & 3u) != 3u) return 0;
++    return (d3 & kOutMask) | (iova & (kPage - 1));
++}
++
++template <class Read>
++inline Plan plan(uint64_t windowBytes, Read rd)
++{
++    Plan p;
++    const uint32_t scr0 = rd(kScr0), id0 = rd(kIdr0), id1 = rd(kIdr1), id2 = rd(kIdr2);
++    if (!(id0 & kIdr0S1ts) || !(id2 & kIdr2Ptfs4k) || (scr0 & kScr0ExidEnable)) {
++        p.error = "unsupported S1/4K/EXID SMMU";
++        return p;
++    }
++    p.groups = id0 & 255u;
++    if (p.groups > 128u) p.groups = 128u;
++    p.banks = id1 & 255u;
++    p.pages = 1u << (((id1 >> 28) & 7u) + 1u);
++    const unsigned oas = (id2 >> 4) & 0xfu;
++    if ((id1 >> 31) || !p.groups || p.banks < 2u || p.banks > 128u || p.pages > 128u ||
++        uint64_t(p.pages + p.banks) * kPage > windowBytes || !oas) {
++        p.error = "unsupported SMMU geometry or OAS";
++        return p;
++    }
++    p.pasize = oas > 5u ? 5u : oas;
++    bool used[128] = {};
++    bool covered[kStreamCount] = {};
++    unsigned freeSlots[kStreamCount] = {}, nFree = 0;
++    for (unsigned i = 0; i < p.groups; ++i) {
++        const uint32_t smr = rd(smrOffset(i)), s2cr = rd(s2crOffset(i));
++        if (!(smr & 0x80000000u)) {
++            if (nFree < kStreamCount) freeSlots[nFree++] = i;
++            continue;
++        }
++        const unsigned type = (s2cr >> 16) & 3u, assigned = s2cr & 255u, mask = (smr >> 16) & 0x7fffu;
++        if (type == 0u && assigned < p.banks) used[assigned] = true;
++        unsigned hit = 0;
++        for (unsigned j = 0; j < kStreamCount; ++j) {
++            if (((kStreams[j] ^ smr) & 0x7fffu & ~mask) != 0u) continue;
++            if (covered[j]) { p.error = "duplicate CDSP SMR coverage"; return p; }
++            covered[j] = true;
++            ++hit;
++        }
++        if (!hit) continue;
++        if (hit != (1u << __builtin_popcount(mask)) || p.matchCount >= kStreamCount ||
++            (type == 0u && (assigned >= p.banks || (rd((p.pages + assigned) * kPage + kCbSctlr) & kSctlrM)))) {
++            p.error = "CDSP stream shares an active or foreign SMR";
++            return p;
++        }
++        p.matches[p.matchCount++] = {i, smr, s2cr, smr};
++    }
++    for (unsigned i = 0; i < kStreamCount; ++i) {
++        if (covered[i]) continue;
++        if (!nFree) { p.error = "no free SMMU SMR slot"; return p; }
++        const unsigned slot = freeSlots[--nFree];
++        p.matches[p.matchCount++] = {slot, rd(smrOffset(slot)), rd(s2crOffset(slot)), 0x80000000u | kStreams[i]};
++    }
++    const unsigned firstS1 = (id1 >> 16) & 255u;
++    for (unsigned b = p.banks; b-- > firstS1;) {
++        if (b == 0u || used[b]) continue;
++        if (rd((p.pages + b) * kPage + kCbSctlr) & kSctlrM) continue;
++        if (sm8750smmu::smmuAsidInUse(p.pages, p.banks, b, b, rd)) continue;
++        p.bank = b;
++        p.cb = (p.pages + b) * kPage;
++        return p;
++    }
++    p.error = "no free S1 context bank with unique ASID";
++    return p;
++}
++
++template <class Read, class Write, class Expired>
++inline bool syncContextTlb(const Plan &p, Read rd, Write wr, Expired expired)
++{
++    if (p.error || p.bank == ~0u) return false;
++    wr(p.cb + kCbTlbiAll, 0xffffffffu);
++    wr(p.cb + kCbTlbSync, 0xffffffffu);
++    while (rd(p.cb + kCbTlbStatus) & 1u)
++        if (expired()) return false;
++    return true;
++}
++
++template <class Read, class Write, class Expired>
++inline const char *apply(const Plan &p, uint64_t tablePa, Read rd, Write wr, Expired expired)
++{
++    if (p.error) return p.error;
++    if (!tablePa || (tablePa & (kPage - 1)) || ((tablePa + kTableBytes - 1) >> kPaBits[p.pasize]))
++        return "CDSP page tables invalid or outside OAS";
++    const uint32_t cb = p.cb;
++    wr(cb + kCbSctlr, 0u);
++    if (rd(cb + kCbSctlr) & kSctlrM) return "CDSP bank would not disable";
++    wr(cba2rOffset(p.bank), 1u);
++    wr(cbarOffset(p.bank), kCbarStage1);
++    wr(cb + kCbTcr2, tcr2For(p.pasize));
++    wr(cb + kCbTcr, kTcrCoherent);
++    wr(cb + kCbTtbr0Lo, uint32_t(tablePa));
++    wr(cb + kCbTtbr0Hi, ttbrHi(tablePa, p.bank));
++    wr(cb + kCbTtbr1Lo, 0u);
++    wr(cb + kCbTtbr1Hi, (p.bank & 0xffu) << 16);
++    wr(cb + kCbContextIdr, 0u);
++    wr(cb + kCbMair0, kMair0Coherent);
++    wr(cb + kCbMair1, 0u);
++    if (!syncContextTlb(p, rd, wr, expired)) return "CDSP context TLB sync timeout";
++    const uint32_t fsr = rd(cb + kCbFsr) & kFsrFaults;
++    if (fsr) wr(cb + kCbFsr, fsr);
++    wr(cb + kCbSctlr, kSctlrWindow);
++    if ((rd(cb + kCbSctlr) & kSctlrRequired) != kSctlrRequired || rd(cba2rOffset(p.bank)) != 1u ||
++        rd(cbarOffset(p.bank)) != kCbarStage1 || rd(cb + kCbTtbr0Lo) != uint32_t(tablePa) ||
++        rd(cb + kCbTtbr0Hi) != ttbrHi(tablePa, p.bank) || rd(cb + kCbTcr) != kTcrCoherent ||
++        rd(cb + kCbMair0) != kMair0Coherent)
++        return "CDSP context bank readback";
++    for (unsigned i = 0; i < p.matchCount; ++i) {
++        const Match &m = p.matches[i];
++        if (rd(smrOffset(m.slot)) != m.oldSmr || rd(s2crOffset(m.slot)) != m.oldS2cr)
++            return "CDSP SMR changed before bind";
++        wr(s2crOffset(m.slot), p.bank);
++        if (m.oldSmr != m.desired) wr(smrOffset(m.slot), m.desired);
++        if ((rd(s2crOffset(m.slot)) & 0x300ffu) != p.bank || rd(smrOffset(m.slot)) != m.desired)
++            return "CDSP SMR/S2CR readback";
++    }
++    wr(kTlbiAllNsNh, 0xffffffffu);
++    wr(kTlbGSync, 0xffffffffu);
++    while (rd(kTlbGStatus) & 1u)
++        if (expired()) return "CDSP global TLB sync timeout";
++    return nullptr;
++}
++
++template <class Read>
++inline Fault readFault(const Plan &p, Read rd)
++{
++    Fault f;
++    if (p.error || p.bank == ~0u) return f;
++    f.fsr = rd(p.cb + kCbFsr);
++    f.farLo = rd(p.cb + kCbFarLo);
++    f.farHi = rd(p.cb + kCbFarHi);
++    f.fsynr0 = rd(p.cb + kCbFsynr0);
++    f.gfsr = rd(kGfsr);
++    f.gfsynr0 = rd(kGfsynr0);
++    return f;
++}
++
++/* First-fit contiguous 4 KiB IOVA allocator with 1 unmapped guard page after every run. */
++struct IovaPool {
++    uint32_t bits[kTotalPages / 32u]{};
++
++    bool used(uint32_t page) const { return page < kTotalPages && ((bits[page / 32u] >> (page % 32u)) & 1u) != 0u; }
++    void set(uint32_t page, bool on) {
++        if (page >= kTotalPages) return;
++        if (on) bits[page / 32u] |= 1u << (page % 32u);
++        else bits[page / 32u] &= ~(1u << (page % 32u));
++    }
++
++    bool alloc(uint32_t pageCount, uint32_t *firstPageOut, uint32_t startSearch = 0u) {
++        if (!pageCount || !firstPageOut || pageCount >= kTotalPages) return false;
++        const uint32_t need = pageCount + 1u; /* +1 unmapped trailing guard page */
++        uint32_t run = 0;
++        for (uint32_t i = startSearch; i < kTotalPages; ++i) {
++            if (!used(i)) {
++                if (++run == need) {
++                    const uint32_t first = i + 1u - need;
++                    for (uint32_t j = 0; j < need; ++j) set(first + j, true);
++                    *firstPageOut = first;
++                    return true;
++                }
++            } else {
++                run = 0;
++            }
++        }
++        return false;
++    }
++
++    bool release(uint32_t firstPage, uint32_t pageCount) {
++        if (!pageCount || firstPage >= kTotalPages || pageCount + 1u > kTotalPages - firstPage) return false;
++        const uint32_t span = pageCount + 1u;
++        for (uint32_t j = 0; j < span; ++j)
++            if (!used(firstPage + j)) return false;
++        for (uint32_t j = 0; j < span; ++j) set(firstPage + j, false);
++        return true;
++    }
++};
++
++} // namespace smmu
++} // namespace sm8750cdsp
+diff --git a/drivers/soc/power/Sm8750Power/Sm8750CdspWire.h b/drivers/soc/power/Sm8750Power/Sm8750CdspWire.h
+new file mode 100644
+index 000000000..31a5850b4
+--- /dev/null
++++ b/drivers/soc/power/Sm8750Power/Sm8750CdspWire.h
+@@ -0,0 +1,207 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Portable SM8750 CDSP FastRPC wire framing and QCOM_SCM_MP_ASSIGN builder.
++ * Wire layout follows Linux drivers/misc/fastrpc.c (sm8750 default_soc_data:
++ * sid_pos = 32, dma_addr_bits_cdsp = 32). */
++#pragma once
++#include <stdint.h>
++#include <string.h>
++
++namespace sm8750cdsp {
++
++constexpr uint32_t kMessageBytes = 40u;
++constexpr uint32_t kMetadataAlign = 128u;       /* FASTRPC_ALIGN */
++constexpr uint32_t kPageBytes = 4096u;
++constexpr uint32_t kContextBank = 2u;           /* compute-cb@2 reg = <2> */
++constexpr uint32_t kMaxArgs = 16u;
++constexpr uint32_t kMaxFdList = 16u;
++constexpr uint32_t kMaxCrcList = 64u;
++
++/* Protection domain IDs (Linux fastrpc.c ROOT_PD / USER_PD / SENSORS_PD). */
++constexpr uint32_t kPdRoot = 0u;
++constexpr uint32_t kPdUser = 1u;
++constexpr uint32_t kPdSensors = 2u;
++
++/* Fixed FastRPC handles and init remote method IDs. */
++constexpr uint32_t kHandleRemotectl = 0u;
++constexpr uint32_t kHandleInit = 1u;
++constexpr uint32_t kHandleDspUtilities = 2u;
++constexpr uint32_t kRmidInitAttach = 0u;
++constexpr uint32_t kRmidInitRelease = 1u;
++constexpr uint32_t kRmidInitMmap = 4u;
++constexpr uint32_t kRmidInitMunmap = 5u;
++constexpr uint32_t kRmidInitCreate = 6u;
++constexpr uint32_t kRmidInitCreateAttr = 7u;
++constexpr uint32_t kRmidInitMemMap = 10u;
++constexpr uint32_t kRmidInitMemUnmap = 11u;
++constexpr uint32_t kModeUnsignedModule = 1u << 3;
++constexpr uint32_t kMmapAddPages = 0x1000u;
++constexpr uint64_t kPdNotifyCtx = 0xabcdabcdull;
++
++inline uint64_t bus(uint64_t iova) { return (uint64_t(kContextBank) << 32) | (iova & 0xffffffffull); }
++inline void put32(uint8_t *p, uint32_t value) { memcpy(p, &value, sizeof value); }
++inline void put64(uint8_t *p, uint64_t value) { memcpy(p, &value, sizeof value); }
++inline uint32_t get32(const uint8_t *p) { uint32_t value; memcpy(&value, p, sizeof value); return value; }
++inline uint64_t get64(const uint8_t *p) { uint64_t value; memcpy(&value, p, sizeof value); return value; }
++
++inline uint32_t alignUp(uint32_t value, uint32_t align) { return (value + align - 1u) & ~(align - 1u); }
++
++constexpr uint32_t makeScalars(uint32_t attr, uint32_t method, uint32_t inBufs, uint32_t outBufs,
++                               uint32_t inHandles = 0u, uint32_t outHandles = 0u)
++{
++    return ((attr & 0x7u) << 29) | ((method & 0x1fu) << 24) | ((inBufs & 0xffu) << 16) |
++           ((outBufs & 0xffu) << 8) | ((inHandles & 0xfu) << 4) | (outHandles & 0xfu);
++}
++
++constexpr uint32_t inBufsOf(uint32_t sc) { return (sc >> 16) & 0xffu; }
++constexpr uint32_t outBufsOf(uint32_t sc) { return (sc >> 8) & 0xffu; }
++constexpr uint32_t inHandlesOf(uint32_t sc) { return (sc >> 4) & 0xfu; }
++constexpr uint32_t outHandlesOf(uint32_t sc) { return sc & 0xfu; }
++constexpr uint32_t nBufsOf(uint32_t sc) { return inBufsOf(sc) + outBufsOf(sc); }
++constexpr uint32_t nScalarsOf(uint32_t sc) { return nBufsOf(sc) + inHandlesOf(sc) + outHandlesOf(sc); }
++
++constexpr uint64_t makeCtx(uint32_t seq, uint32_t slot, uint32_t pd)
++{
++    return (uint64_t(seq) << 16) | (uint64_t(slot & 0xffu) << 8) | uint64_t(pd & 0xfu);
++}
++
++struct WireArg {
++    const uint8_t *inData = nullptr;
++    uint32_t length = 0;
++    uint32_t dmaIova = 0;
++    uint32_t dmaOffset = 0;
++    int32_t dmaFd = -1;
++    bool isDma = false;
++};
++
++/* Builds a complete Linux-exact FastRPC metadata+inline-args packet inside
++ * [pktBuf, pktBuf + pktCap) mapped at pktIova, and emits the 40-byte GLINK
++ * fastrpc_msg. Returns false on overflow or invalid argument count. */
++inline bool buildInvoke(uint8_t *pktBuf, uint32_t pktCap, uint32_t pktIova,
++                        uint32_t msgClientId, uint32_t tid, uint64_t ctx,
++                        uint32_t handle, uint32_t sc,
++                        const WireArg *args, uint32_t argCount,
++                        uint8_t msgOut[kMessageBytes],
++                        uint32_t inlineOffsets[kMaxArgs],
++                        uint32_t *msgSizeOut)
++{
++    const uint32_t inBufs = inBufsOf(sc);
++    const uint32_t nbufs = nBufsOf(sc);
++    const uint32_t nscalars = nScalarsOf(sc);
++    if (!pktBuf || !msgOut || !msgSizeOut || (pktIova & (kPageBytes - 1)) || nscalars != argCount || nscalars > kMaxArgs)
++        return false;
++    if (nscalars && !args) return false;
++
++    const uint32_t listOff = 16u * nscalars;
++    const uint32_t pagesOff = listOff + 8u * nscalars;
++    const uint32_t metalen = pagesOff + 16u * nscalars + 8u * kMaxFdList + 4u * kMaxCrcList + 4u;
++    uint32_t cursor = alignUp(metalen, kMetadataAlign);
++    if (cursor > pktCap) return false;
++    memset(pktBuf, 0, cursor);
++    if (inlineOffsets) memset(inlineOffsets, 0, sizeof(uint32_t) * kMaxArgs);
++
++    for (uint32_t i = 0; i < nbufs; ++i) {
++        put32(pktBuf + listOff + 8u * i + 4u, i);
++        const uint32_t len = args[i].length;
++        if (!len) continue;
++        put32(pktBuf + listOff + 8u * i, 1u);
++        if (args[i].isDma) {
++            const uint64_t addr = uint64_t(args[i].dmaIova) + args[i].dmaOffset;
++            const uint64_t first = addr & ~uint64_t(kPageBytes - 1);
++            const uint64_t last = (addr + len - 1u) & ~uint64_t(kPageBytes - 1);
++            put64(pktBuf + 16u * i, addr);
++            put64(pktBuf + 16u * i + 8u, len);
++            put64(pktBuf + pagesOff + 16u * i, bus(first));
++            put64(pktBuf + pagesOff + 16u * i + 8u, last - first + kPageBytes);
++        } else {
++            cursor = alignUp(cursor, kMetadataAlign);
++            if (len > pktCap || cursor > pktCap - len) return false;
++            if (inlineOffsets) inlineOffsets[i] = cursor;
++            if (i < inBufs) {
++                if (!args[i].inData) return false;
++                memcpy(pktBuf + cursor, args[i].inData, len);
++            } else {
++                memset(pktBuf + cursor, 0, len);
++            }
++            const uint64_t addr = uint64_t(pktIova) + cursor;
++            const uint64_t first = addr & ~uint64_t(kPageBytes - 1);
++            const uint64_t last = (addr + len - 1u) & ~uint64_t(kPageBytes - 1);
++            put64(pktBuf + 16u * i, addr);
++            put64(pktBuf + 16u * i + 8u, len);
++            put64(pktBuf + pagesOff + 16u * i, bus(first));
++            put64(pktBuf + pagesOff + 16u * i + 8u, last - first + kPageBytes);
++            cursor += len;
++        }
++    }
++    for (uint32_t i = nbufs; i < nscalars; ++i) {
++        const uint32_t len = args[i].length;
++        put32(pktBuf + listOff + 8u * i, len ? 1u : 0u);
++        put32(pktBuf + listOff + 8u * i + 4u, i);
++        put32(pktBuf + 16u * i, uint32_t(args[i].dmaFd));
++        put32(pktBuf + 16u * i + 4u, args[i].dmaOffset);
++        put32(pktBuf + 16u * i + 8u, len);
++        put32(pktBuf + 16u * i + 12u, 0u);
++        if (args[i].isDma && len) {
++            const uint64_t first = uint64_t(args[i].dmaIova) & ~uint64_t(kPageBytes - 1);
++            const uint64_t last = (uint64_t(args[i].dmaIova) + len - 1u) & ~uint64_t(kPageBytes - 1);
++            put64(pktBuf + pagesOff + 16u * i, bus(first));
++            put64(pktBuf + pagesOff + 16u * i + 8u, last - first + kPageBytes);
++        }
++    }
++
++    const uint32_t msgSize = alignUp(cursor, kPageBytes);
++    if (msgSize > pktCap) return false;
++    memset(msgOut, 0, kMessageBytes);
++    put32(msgOut + 0u, msgClientId);
++    put32(msgOut + 4u, tid);
++    put64(msgOut + 8u, ctx);
++    put32(msgOut + 16u, handle);
++    put32(msgOut + 20u, sc);
++    put64(msgOut + 24u, bus(pktIova));
++    put64(msgOut + 32u, msgSize);
++    *msgSizeOut = msgSize;
++    return true;
++}
++
++inline bool response(const uint8_t *message, uint32_t length, uint64_t *context, int32_t *retval)
++{
++    if (!message || length < 12u || !context || !retval) return false;
++    *context = get64(message);
++    *retval = static_cast<int32_t>(get32(message + 8u));
++    return true;
++}
++
++/* QCOM_SCM_MP_ASSIGN shared memory page builder (global_sync_mem -> HLOS + CDSP). */
++constexpr uint32_t kVmidHlos = 3u;
++constexpr uint32_t kVmidCdsp = 0x1eu;
++constexpr uint32_t kPermRw = 6u;
++constexpr uint32_t kMpAssignArginfo = 0x1117u; /* QCOM_SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL) */
++constexpr uint32_t kAssignSrcOffset = 0x00u;
++constexpr uint32_t kAssignMemOffset = 0x40u;
++constexpr uint32_t kAssignDestOffset = 0x80u;
++constexpr uint32_t kAssignExtOffset = 0x100u;
++constexpr uint32_t kAssignMemBytes = 16u;
++constexpr uint32_t kAssignSrcBytes = 4u;
++constexpr uint32_t kAssignDestBytes = 48u;
++
++inline void buildAssignMemSharedPage(uint8_t *page, uint64_t pagePhysical, uint64_t regionBase, uint64_t regionBytes,
++                                     uint32_t remoteVmid, uint64_t regArgs[4])
++{
++    memset(page, 0, kPageBytes);
++    put32(page + kAssignSrcOffset, kVmidHlos);
++    put64(page + kAssignMemOffset, regionBase);
++    put64(page + kAssignMemOffset + 8u, regionBytes);
++    put32(page + kAssignDestOffset, kVmidHlos);
++    put32(page + kAssignDestOffset + 4u, kPermRw);
++    put32(page + kAssignDestOffset + 24u, remoteVmid);
++    put32(page + kAssignDestOffset + 28u, kPermRw);
++    put64(page + kAssignExtOffset, kAssignSrcBytes);
++    put64(page + kAssignExtOffset + 8u, pagePhysical + kAssignDestOffset);
++    put64(page + kAssignExtOffset + 16u, kAssignDestBytes);
++    put64(page + kAssignExtOffset + 24u, 0u);
++    regArgs[0] = pagePhysical + kAssignMemOffset;
++    regArgs[1] = kAssignMemBytes;
++    regArgs[2] = pagePhysical + kAssignSrcOffset;
++    regArgs[3] = pagePhysical + kAssignExtOffset;
++}
++
++} // namespace sm8750cdsp
+diff --git a/drivers/soc/power/Sm8750Power/tests/cdsp_host.cpp b/drivers/soc/power/Sm8750Power/tests/cdsp_host.cpp
+new file mode 100644
+index 000000000..f75f2ab3d
+--- /dev/null
++++ b/drivers/soc/power/Sm8750Power/tests/cdsp_host.cpp
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#include "../Sm8750CdspWire.h"
++#include "../Sm8750CdspSmmu.h"
++#include <cstdio>
++#include <vector>
++
++static int failures;
++#define CHECK(x) do { if (!(x)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #x); ++failures; } } while (0)
++
++struct FakeSmmu {
++    static constexpr uint32_t kPages = 64u, kBanks = 64u, kGroups = 64u;
++    std::vector<uint32_t> regs;
++    FakeSmmu() : regs((kPages + kBanks) * 1024u, 0u) {
++        wr(sm8750cdsp::smmu::kIdr0, sm8750cdsp::smmu::kIdr0S1ts | kGroups);
++        wr(sm8750cdsp::smmu::kIdr1, (5u << 28) | (8u << 16) | kBanks); /* 64 pages, firstS1=8, 64 banks */
++        wr(sm8750cdsp::smmu::kIdr2, sm8750cdsp::smmu::kIdr2Ptfs4k | (1u << 4)); /* 4K, OAS=36 */
++    }
++    uint32_t rd(uint32_t off) const { return regs[off / 4u]; }
++    void wr(uint32_t off, uint32_t val) {
++        if ((off & 0xfffu) == sm8750cdsp::smmu::kCbSctlr && off >= kPages * 4096u) {
++            /* Emulate SM8750 SMMU clearing ASIDPNE bit 12 on readback. */
++            val &= ~(1u << 12);
++        }
++        regs[off / 4u] = val;
++    }
++};
++
++static void testFastRpcWire()
++{
++    constexpr uint32_t kIova = 0x40000000u;
++    uint8_t pkt[8192] = {};
++    uint8_t msg[sm8750cdsp::kMessageBytes] = {};
++    uint32_t offs[sm8750cdsp::kMaxArgs] = {};
++    uint32_t msgSize = 0;
++
++    /* 1. Root PD INIT_ATTACH (kernel=true -> msg client_id=0, payload client_id=1, pd=ROOT_PD=0). */
++    const uint32_t clientId = 1u;
++    sm8750cdsp::WireArg attachArg;
++    attachArg.inData = reinterpret_cast<const uint8_t *>(&clientId);
++    attachArg.length = sizeof clientId;
++    const uint64_t ctx = sm8750cdsp::makeCtx(7u, 1u, sm8750cdsp::kPdRoot);
++    const uint32_t sc = sm8750cdsp::makeScalars(0u, sm8750cdsp::kRmidInitAttach, 1u, 0u);
++    CHECK(sm8750cdsp::buildInvoke(pkt, sizeof pkt, kIova, 0u, 1u, ctx, sm8750cdsp::kHandleInit, sc,
++                                  &attachArg, 1u, msg, offs, &msgSize));
++    CHECK(msgSize == 4096u);
++    CHECK(sm8750cdsp::get32(msg + 0u) == 0u);
++    CHECK(sm8750cdsp::get32(msg + 4u) == 1u);
++    CHECK(sm8750cdsp::get64(msg + 8u) == ctx);
++    CHECK((ctx & 0xfu) == sm8750cdsp::kPdRoot);
++    CHECK(sm8750cdsp::get32(msg + 16u) == sm8750cdsp::kHandleInit);
++    CHECK(sm8750cdsp::get32(msg + 20u) == 0x00010000u);
++    CHECK(sm8750cdsp::get64(msg + 24u) == sm8750cdsp::bus(kIova));
++    CHECK(sm8750cdsp::get64(msg + 32u) == 4096u);
++    /* Inline payload sits inside page 0 at FASTRPC_ALIGN=128 boundary (offset 0x200). */
++    CHECK(offs[0] == 0x200u);
++    CHECK(sm8750cdsp::get32(pkt + offs[0]) == clientId);
++    CHECK(sm8750cdsp::get64(pkt + 0u) == uint64_t(kIova) + 0x200u);
++    CHECK(sm8750cdsp::get64(pkt + 8u) == 4u);
++    CHECK(sm8750cdsp::get32(pkt + 16u) == 1u && sm8750cdsp::get32(pkt + 20u) == 0u);
++    CHECK(sm8750cdsp::get64(pkt + 24u) == sm8750cdsp::bus(kIova));
++    CHECK(sm8750cdsp::get64(pkt + 32u) == 4096u);
++
++    /* 2. GET_DSP_INFO (1 inline in + 1 inline out of 1020 bytes -> 2 args). */
++    const uint32_t capCount = 255u;
++    sm8750cdsp::WireArg infoArgs[2];
++    infoArgs[0].inData = reinterpret_cast<const uint8_t *>(&capCount);
++    infoArgs[0].length = sizeof capCount;
++    infoArgs[1].length = 255u * 4u;
++    const uint32_t infoSc = sm8750cdsp::makeScalars(0u, 0u, 1u, 1u);
++    CHECK(sm8750cdsp::buildInvoke(pkt, sizeof pkt, kIova, 0u, 1u,
++                                  sm8750cdsp::makeCtx(8u, 1u, sm8750cdsp::kPdRoot),
++                                  sm8750cdsp::kHandleDspUtilities, infoSc, infoArgs, 2u, msg, offs, &msgSize));
++    CHECK(msgSize == 4096u);
++    CHECK(offs[0] == 0x200u && offs[1] == 0x280u);
++    CHECK(sm8750cdsp::get32(pkt + offs[0]) == 255u);
++    CHECK(sm8750cdsp::get64(pkt + 16u) == uint64_t(kIova) + 0x280u);
++    CHECK(sm8750cdsp::get64(pkt + 24u) == 1020u);
++
++    /* 3. DMA buffer argument passes external IOVA directly without consuming inline space. */
++    sm8750cdsp::WireArg dmaArg;
++    dmaArg.isDma = true;
++    dmaArg.dmaIova = 0x40100000u;
++    dmaArg.dmaOffset = 0x400u;
++    dmaArg.length = 8192u;
++    CHECK(sm8750cdsp::buildInvoke(pkt, sizeof pkt, kIova, 1u, 2u,
++                                  sm8750cdsp::makeCtx(9u, 1u, sm8750cdsp::kPdUser),
++                                  21u, sm8750cdsp::makeScalars(0u, 1u, 1u, 0u), &dmaArg, 1u, msg, offs, &msgSize));
++    CHECK(sm8750cdsp::get64(pkt + 0u) == 0x40100400ull);
++    CHECK(sm8750cdsp::get64(pkt + 24u) == sm8750cdsp::bus(0x40100000u));
++    CHECK(sm8750cdsp::get64(pkt + 32u) == 12288u); /* spans 3 pages due to 0x400 offset */
++
++    /* 4. Response parsing accepts both 12-byte and 16-byte wire responses. */
++    uint8_t reply[16] = {};
++    sm8750cdsp::put64(reply, ctx);
++    sm8750cdsp::put32(reply + 8u, 0u);
++    uint64_t rctx = 0;
++    int32_t rval = -1;
++    CHECK(sm8750cdsp::response(reply, 12u, &rctx, &rval) && rctx == ctx && rval == 0);
++    CHECK(sm8750cdsp::response(reply, 16u, &rctx, &rval) && rctx == ctx && rval == 0);
++    CHECK(!sm8750cdsp::response(reply, 11u, &rctx, &rval));
++}
++
++static void testAssignMem()
++{
++    uint8_t page[4096] = {};
++    uint64_t regArgs[4] = {};
++    constexpr uint64_t pagePhys = 0x89abc000ull;
++    sm8750cdsp::buildAssignMemSharedPage(page, pagePhys, 0x82600000ull, 0x100000ull, sm8750cdsp::kVmidCdsp, regArgs);
++    CHECK(sm8750cdsp::kMpAssignArginfo == 0x1117u);
++    CHECK(regArgs[0] == pagePhys + 0x40u && regArgs[1] == 16u && regArgs[2] == pagePhys && regArgs[3] == pagePhys + 0x100u);
++    CHECK(sm8750cdsp::get32(page + 0x00) == 3u);
++    CHECK(sm8750cdsp::get64(page + 0x40) == 0x82600000ull && sm8750cdsp::get64(page + 0x48) == 0x100000ull);
++    CHECK(sm8750cdsp::get32(page + 0x80) == 3u && sm8750cdsp::get32(page + 0x84) == 6u);
++    CHECK(sm8750cdsp::get32(page + 0x98) == 0x1eu && sm8750cdsp::get32(page + 0x9c) == 6u);
++    CHECK(sm8750cdsp::get64(page + 0x100) == 4u && sm8750cdsp::get64(page + 0x108) == pagePhys + 0x80u &&
++          sm8750cdsp::get64(page + 0x110) == 48u && sm8750cdsp::get64(page + 0x118) == 0u);
++}
++
++static void testSmmuStage1()
++{
++    using namespace sm8750cdsp::smmu;
++    FakeSmmu hw;
++    /* Pre-populate a masked firmware SMR (0x0c02, mask 0x20 -> covers 0x0c02 and 0x0c22) in bypass,
++     * plus an active bank 63 owned by another driver (with ASID 63). */
++    hw.wr(smrOffset(0u), 0x80000000u | (0x20u << 16) | 0x0c02u);
++    hw.wr(s2crOffset(0u), 1u << 16); /* bypass */
++    hw.wr(smrOffset(1u), 0x80000000u | 0x1401u);
++    hw.wr(s2crOffset(1u), 63u);
++    hw.wr((FakeSmmu::kPages + 63u) * kPage + kCbSctlr, 1u);
++    hw.wr(cbarOffset(63u), kCbarStage1);
++    hw.wr((FakeSmmu::kPages + 63u) * kPage + kCbTtbr0Hi, 63u << 16);
++
++    const Plan p = plan((FakeSmmu::kPages + FakeSmmu::kBanks) * kPage, [&](uint32_t o) { return hw.rd(o); });
++    CHECK(!p.error);
++    CHECK(p.bank == 62u); /* skipped bank 63 */
++    CHECK(p.matchCount == 4u); /* 1 masked SMR for {0x0c02,0x0c22} + 3 fresh exact SMRs */
++
++    std::vector<uint64_t> tables(kTableBytes / sizeof(uint64_t), 0ull);
++    constexpr uint64_t kTablePa = 0x912340000ull; /* above 4 GiB, inside 36-bit OAS */
++    CHECK(initPageTables(tables.data(), kTablePa));
++    const uint64_t phys[3] = {0x920001000ull, 0x920005000ull, 0x920009000ull};
++    CHECK(mapPages(tables.data(), 4u, phys, 3u, p.pasize));
++    CHECK(walk(tables.data(), kTablePa, kIovaBase + 4u * kPage + 0x123u) == 0x920001123ull);
++    CHECK(walk(tables.data(), kTablePa, kIovaBase + 5u * kPage + 0x456u) == 0x920005456ull);
++    CHECK(walk(tables.data(), kTablePa, kIovaBase + 6u * kPage + 0xfffu) == 0x920009fffull);
++    CHECK(walk(tables.data(), kTablePa, kIovaBase + 7u * kPage) == 0ull); /* unmapped guard page */
++    unmapPages(tables.data(), 4u, 3u);
++    CHECK(walk(tables.data(), kTablePa, kIovaBase + 4u * kPage) == 0ull);
++
++    const char *err = apply(p, kTablePa, [&](uint32_t o) { return hw.rd(o); },
++                            [&](uint32_t o, uint32_t v) { hw.wr(o, v); }, [] { return false; });
++    CHECK(!err);
++    CHECK((hw.rd(p.cb + kCbSctlr) & kSctlrRequired) == kSctlrRequired);
++    CHECK(hw.rd(s2crOffset(0u)) == 62u);
++
++    /* IovaPool guard page & release safety. */
++    IovaPool pool;
++    uint32_t a = 0, b = 0;
++    CHECK(pool.alloc(4u, &a, 64u) && a == 64u);
++    CHECK(pool.alloc(2u, &b, 64u) && b == 69u); /* 64..67 + guard 68 -> next at 69 */
++    CHECK(pool.release(a, 4u));
++    CHECK(!pool.release(a, 4u)); /* double free rejected */
++    CHECK(pool.alloc(4u, &a, 64u) && a == 64u); /* reused cleanly */
++}
++
++int main()
++{
++    testFastRpcWire();
++    testAssignMem();
++    testSmmuStage1();
++    std::printf("cdsp_host: %s\n", failures ? "FAIL" : "PASS");
++    return failures ? 1 : 0;
++}

@@ -1,0 +1,28 @@
+diff --git a/Platforms/OnePlus/erhaiPkg/erhai.dsc b/Platforms/OnePlus/erhaiPkg/erhai.dsc
+--- a/Platforms/OnePlus/erhaiPkg/erhai.dsc
++++ b/Platforms/OnePlus/erhaiPkg/erhai.dsc
+@@ -63,16 +63,16 @@
+   #
+   # SMBIOS
+   #
+-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemManufacturer|"OnePlus"
+-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel|"Pad 2 Pro"
+-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"erhai"
+-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"OPD2413"
+-  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemBoardModel|"OPD2413"
++  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemManufacturer|"Lenovo"
++  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemModel|"Legion Y700 Gen 4"
++  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailModel|"elden"
++  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemRetailSku|"TB322FC"
++  gSiliciumPkgTokenSpaceGuid.PcdSmbiosSystemBoardModel|"TB322FC"
+ 
+   #
+   # Simple Frame Buffer
+-  # erhai panel: XN242_P_D_A0024_vid, 3392x2400
++  # elden panel: CSOT PP8807HB1-1, 1904x3040
+   #
+-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|3392
+-  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|2400
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferWidth|1904
++  gSiliciumPkgTokenSpaceGuid.PcdFrameBufferHeight|3040
+   gSiliciumPkgTokenSpaceGuid.PcdFrameBufferColorDepth|32

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[firmware]
+release = "TB322FC_ZUXOS_1.5.10"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+license_note = "Original Lenovo TB322FC AW88461 SmartPA ACF extracted locally from vendor_a."
+
+[[file]]
+board = "elden"
+name = "aw882xx_acf.bin"
+image = "vendor_a.img"
+member = "/firmware/aw882xx_acf.bin"
+size = 1792
+sha256 = "9f2a14b4148c7dc4bc54f3a38d859a4939101e0e32387a626d62237b88074bb4"

@@ -1,0 +1,142 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+legion-y700-gen4-macos: Bare-metal macOS 27.3 bring-up, board patches, and
+pre-flash safety tooling for the Lenovo Legion Y700 Gen 4 (TB322FC / elden)
+Copyright (c) 2026 chenyuhao0628 and contributors
+
+Non-Affiliation & Zero Proprietary Binaries Notice
+--------------------------------------------------
+This project is an independent community hardware bring-up effort and is NOT
+affiliated with, endorsed by, or sponsored by Apple Inc., Lenovo Group Ltd.,
+Qualcomm Incorporated, or OnePlus Technology Co., Ltd.
+
+This repository distributes ONLY source code, board descriptions, text patches,
+SHA-256 firmware verification pins, safety gates, and documentation.
+It contains and distributes:
+  - NO Apple macOS images, kernels, KDKs, frameworks, or proprietary binaries
+  - NO Lenovo or Qualcomm closed-source firmware (.mbn, .elf, .bin, .fw, .img)
+  - NO Firehose programmers or pre-built BOOT.BIN / esp.fat images
+
+Each user must legally obtain macOS build inputs and extract stock firmware
+from their own TB322FC device locally. Build outputs MUST NOT be redistributed.
+
+Upstream & Community Attribution
+--------------------------------
+This work stands on the shoulders of the SM8750 open-source & UniXNU community:
+
+1. yzddmr6/onepluspad-2pro-macos (active baseline: v1.0.0, commit 4c19514f;
+   prior v0.17.0 commit 8ba1bacd & v0.14.0/v0.14.1/v0.15.0 preserved in git history)
+   License: BSD-2-Clause-Patent (plus component licenses listed in upstream NOTICE)
+   Role: Core SM8750 bare-metal macOS 27.3 kernel collection linker, TurnipMetal,
+   drivers (Sm8750Gpu, Sm8750Video, ErhaiTouch, Sm8750Dwc3, Sm8750UsbHost,
+   Sm8750XhciHost, Sm8750Wifi, Sm8750Dpu, Sm8750Camera, NativeUfs, etc.),
+   Sm8750DisplayFollow.h / TouchDisplaySync.h / ControllerLoan.h, and build pipeline.
+   The active subsystem patch series in patches/v1.0.0-elden/ (8 patches / 222 files at the v1.0.0-elden release)
+   applies cleanly on top of v1.0.0 (4c19514f), and the legacy series in
+   patches/v0.17.0-elden/ (8 patches, 218 files) applies cleanly on top of
+   v0.17.0 (8ba1bacd); both preserve all upstream SPDX headers and attribution.
+
+2. xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux
+   Role: Mainline Linux device tree (DTS) and hardware bring-up reference for
+   Lenovo Legion Y700 Gen 4 (TB322FC / elden), documenting dual USB-C muxing
+   (TLMM GPIO 29), external NXP PTN3222 eUSB2 repeater, FSA4480 SBU muxes,
+   display geometry, and peripheral pinouts/rails.
+
+3. jerry-2009/UNIXNU_elden
+   Role: Board-specific UniXNU reference for TB322FC (elden), including WCN7851
+   Peach firmware protocol findings (HTT SRNG 56B, DP bank 0x0204, Peach 16K
+   idle-link cookies, SW2WBM ringId=121, OEM-WIRE WMI extensions), AW99706
+   backlight register details, WCN7851 Bluetooth firmware conventions, and
+   PMIC GLINK BATTMGR charge-control / Lenovo OEM 0x60 read-only property
+   semantics (EldenPmicGlink).
+
+4. GuangYiDing/OPPO-Pad-Mini-macOS-Release
+   License: BSD-2-Clause-Patent
+   Role: Original OPDUnlock Liquid Glass AuthorizationPlugin architecture
+   (PBKDF2+AES-256-GCM hardware-bound vault, PIN/3x3 pattern UI, audiomxd
+   UID-0 spin guard), adapted for Lenovo Legion Y700 Gen 4 in tools/EldenUnlock/.
+
+5. miaoyu114514-coder/Y700-macOS
+   License: BSD-2-Clause-Patent
+   Role: Reference for (a) Lenovo Legion Y700 Gen 4 Secondary MI2S SD1 speaker
+   AudioReach routing (I2S Sink 0x0700100A / PARAM_I2S_INTF 0x08001019) and
+   AW88461 hardware volume attenuation protection concept; (b) SM8750 SDCC2 /
+   SDHCI-MSM v5 register, PIO, eject, and sleep/wake re-recognition sequence
+   (y700_sdhc/sdhc.cpp), re-architected cleanly at source level as EldenSdhc.h
+   + EldenSdhcDisk (RO/RW modes, level/latched hotplug state machine, v0.14.1
+   sm8750_rpmh_write_batch); (c) local-console-user torch privilege concept
+   (torch_priv.cpp), implemented cleanly in Sm8750Torch.cpp alongside TB322FC
+   2-channel 0x09 / 500 mA board adaptation; and (d) empty-password device
+   keybag unlock verification against ShadowHashData (y700_sdhc/aks_unlock.cpp),
+   integrated cleanly at source level in KeyStoreStandIn.cpp::unlockDevice().
+
+6. UniXNU/ShengUfs (https://github.com/UniXNU/ShengUfs, Copyright (c) 2026
+   blu-sharky)
+   License: BSD-2-Clause / BSD-2-Clause-Patent
+   Role: Origin of WriteBooster.h (JEDEC JESD220E/F runtime-only UFS
+   WriteBooster flag enablement), extended for TB322FC in NativeUfs with
+   read-only probe mode (native-ufs-wb=2) and Hibern8/host-reset resume guard.
+
+7. UniXNU/QcomGeniSpi
+   License: BSD-2-Clause-Patent
+   Role: SM8750 QUPv3 GENI SE-DMA hardware SPI reference alongside Linux
+   mainline (gcc-sm8750.c, spi-geni-qcom.c, qcom-geni-se.c, sm8750.dtsi),
+   used for clean-room ErhaiTouch GeniSpi.h + isolated Stage-1 SMMU SE-DMA.
+
+8. Droid-VM/macOS-DroidVM, lenzhang/UniXNU-xiaomipad8pro, Mesa / Turnip
+   (Freedreno), and the broader Qualcomm SM8750 mainline Linux community.
+   Note: GC08A8 register sequences (Gc08a8Regs.h), S5KJNS register sequences
+   (S5kjnsRegs.h), and the SM8750 CSIPHY v2.4 lane table embedded in
+   EldenCamssC2.h carry SPDX-License-Identifier: GPL-2.0-only per their Linux
+   kernel sensor/CAMSS origins. All other board/ISP/AF/EEPROM/Chromatix/charge
+   headers carry SPDX-License-Identifier: BSD-2-Clause-Patent.
+
+9. The optional EldenFace worker uses Microsoft ONNX Runtime (MIT) and
+   OpenCV Zoo models YuNet (MIT) and SFace (Apache-2.0). The runtime and
+   model files are obtained at build time. Their licenses accompany the
+   optional worker build in onnxruntime.LICENSE, yunet.LICENSE and sface.LICENSE.
+   https://github.com/microsoft/onnxruntime
+   https://github.com/opencv/opencv_zoo
+
+EldenKeyboard Pinyin.txt derives from jieba and pypinyin. See
+tools/EldenKeyboard/Lexicon-LICENSE.txt for attribution and MIT terms.
+
+The opt-in tools/EldenMetalNPU driver patches target TurnipMetal
+ccfdb6065efaf92800ea349ca9f4d16937202f92 (BSD-2-Clause-Patent).
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+https://github.com/yzddmr6/TurnipMetal
+The matrix argument layout and Q8_0 block format of ggml (MIT) are
+interoperability references. No ggml shaders or binaries are included.
+https://github.com/ggml-org/llama.cpp/tree/620d2225c/ggml/src/ggml-metal
+
+EldenMetalNPU uses the TB322FC port of the upstream sensor, SMMU and
+Qualcomm firmware helpers noted above. Its optional isolated build selects
+hardware routines and wire helpers from snwct's experimental CDSP work,
+BSD-2-Clause-Patent, revision 53c686a6b673e1479d9b1296edbf9a1bf57986ce.
+https://github.com/yzddmr6/onepluspad-2pro-macos/pull/510
+The buffer layout and remote_handle64 entry points follow Qualcomm FastRPC.
+https://github.com/qualcomm/fastrpc/blob/development/inc/remote.h
+The implementation also references the listener protocol and Hexagon
+linker options used in tinygrad's MIT-licensed DSP backend.
+https://github.com/tinygrad/tinygrad/blob/master/tinygrad/runtime/ops_dsp.py
+No Qualcomm runtime, firmware, third-party model or kernel binary is bundled.
+
+The EldenMetalNPU HMX experiment uses instruction encodings documented in
+the LLVM Hexagon backend work and compares the resource API, layout and
+scale format with the following publications and open-source implementations.
+https://github.com/llvm/llvm-project/pull/240595
+https://github.com/qualcomm/hexagon-mlir/blob/main/qcom_hexagon_backend/bin/runtime/HMXMicroDaemon/HMXMicroDaemon.cc
+https://docs.qualcomm.com/doc/80-N2040-62/80-N2040-62_REV_AA_Qualcomm_Hexagon_V81_HMX_Programmers_Reference_Manual.pdf
+https://github.com/xwhzz/mini-htp/blob/main/hmx_matmul_dsp.c
+https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-hexagon/htp/main.c
+The system integration question is tracked at
+https://github.com/yzddmr6/onepluspad-2pro-macos/issues/499
+
+The optional Adreno 830 workgroup scheduling patch targets Mesa Turnip
+410402205e4a54f6b596f30afbfa48903b2a574b with Darwin changes.
+https://gitlab.freedesktop.org/mesa/mesa/-/tree/410402205e4a54f6b596f30afbfa48903b2a574b/src/freedreno
+The tests use independent kernels. Workgroup selection and reference
+checks were informed by Qualcomm's optimization guide and sample code.
+https://docs.qualcomm.com/doc/80-NB295-11/80-NB295-11_REV_C_Qualcomm_Snapdragon_Mobile_Platform_Opencl_General_Programming_and_Optimization.pdf
+https://github.com/SnapdragonGameStudios/adreno-gpu-vulkan-code-sample-framework/blob/main/samples/cooperative_matrix/README.md
+https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md

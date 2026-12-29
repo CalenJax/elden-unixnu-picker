@@ -1,0 +1,145 @@
+name: Safety Gate & Compliance CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --quiet cryptography
+
+      - name: Run safety-gate & compliance unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify Python bytecode compilation
+        run: python3 -m py_compile scripts/*.py scripts/builder/*.py scripts/installer/*.py scripts/multiboot/*.py tests/*.py
+
+      - name: Verify shell script syntax
+        run: bash -n scripts/*.sh scripts/builder/*.sh tools/*/*.sh
+
+      - name: Validate qdl XML templates against elden_config.toml
+        run: |
+          python3 scripts/verify_release.py --xml templates/qdl/flash_esp.xml
+          python3 scripts/verify_release.py --xml templates/qdl/flash_stage2b_full.xml --allow-boot-a
+
+      - name: Enforce zero proprietary binaries tracked in git
+        run: |
+          BAD=$(git ls-files | grep -iE '\.(img|sparse|dmg|pkg|ipsw|bin|mbn|elf|fw|fat|fd|dtb|dtbo|raw|zst|pem|key)$|BOOT\.BIN' || true)
+          if [ -n "$BAD" ]; then
+            echo "ERROR: Forbidden binary/proprietary files tracked in git:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "PASS: zero proprietary binaries tracked."
+
+      - name: Verify subsystem source patches are pure text and git-apply parseable
+        run: |
+          if grep -rnE '^(Binary files |GIT binary patch)' patches/v*-elden/*.patch; then
+            echo "ERROR: Binary diff placeholder found in subsystem patches (breaks plain git apply)"
+            exit 1
+          fi
+          for p in patches/v*-elden/*.patch; do
+            if git apply --stat "$p" | grep -E '\|[[:space:]]+Bin'; then
+              echo "ERROR: git apply --stat reported binary hunk in $p"
+              exit 1
+            fi
+          done
+          PYTHONPATH=scripts python3 - <<'PY'
+          from pathlib import Path
+          from split_elden_patch import load_series_diffs
+          for directory in sorted(Path('patches').glob('v*-elden')):
+              series, files = load_series_diffs(directory)
+              print(f'{directory}: {len(series)} subsystem patches, {len(files)} unique files')
+          PY
+
+      - name: Run Docs-as-Code & Pitfall-to-Guard consistency gate
+        run: python3 scripts/check_docs_and_pitfalls.py
+
+  upstream-host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Ensure clang++ ASan+UBSan toolchain is available
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1 || ! printf 'int main(){return 0;}\n' | clang++ -x c++ - -fsanitize=address,undefined -o /tmp/san_probe 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang llvm
+          fi
+          rm -f /tmp/san_probe
+          clang++ --version
+          python3 --version
+
+      - name: Apply patches to upstream v1.0.0 (4c19514f) & run C/C++ ASan+UBSan host tests
+        run: bash scripts/run_upstream_host_tests.sh
+
+  macos-tools:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Print macOS & Xcode SDK environment
+        run: |
+          sw_vers
+          xcodebuild -version || true
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Build companion userland tools (arm64) & run EldenUnlock ASan+UBSan tests
+        run: |
+          OUT="$RUNNER_TEMP/elden-tools"
+          mkdir -p "$OUT"
+          bash tools/EldenHaptics/build_elden_haptic.sh --out "$OUT/EldenHaptics"
+          bash tools/EldenOta/build_elden_ota.sh --out "$OUT/EldenOta"
+          bash tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh --out "$OUT/EldenPowerKeySleep"
+          bash tools/EldenStatus/build_elden_status.sh --out "$OUT/EldenStatus"
+          bash tools/EldenStatus/test_lock_manager.sh
+          bash tools/EldenStatus/test_sleep_policy.sh
+          bash tools/EldenStatus/test_pad.sh
+          bash tools/EldenStatus/test_refresh_and_warmup.sh
+          bash tools/EldenStatus/test_power_profiles.sh
+          bash tools/EldenKeyboard/tests/run.sh
+          clang++ -std=c++20 -O2 -Wall -Wextra -Werror -fobjc-arc -arch arm64 -mmacosx-version-min=15.0 \
+            -framework Foundation -framework Metal -framework QuartzCore \
+            tools/EldenBench/turnip_memoryless_ab.mm -o "$OUT/turnip_memoryless_ab"
+          SDK_MAJOR="$(xcrun --sdk macosx --show-sdk-version | cut -d. -f1)"
+          echo "Detected macOS SDK major version: $SDK_MAJOR"
+          if [ "${SDK_MAJOR:-0}" -ge 26 ]; then
+            bash tools/EldenKeyboard/build_elden_keyboard.sh --out "$OUT/EldenKeyboard"
+            bash tools/EldenUnlock/build_elden_unlock.sh --out "$OUT/EldenUnlock"
+          else
+            echo "SDK < 26: running EldenUnlock host C++ ASan+UBSan unit tests (skipping macOS 26 Liquid Glass SwiftUI targets)"
+            clang++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+              -Wall -Wextra -Werror -Itools/EldenUnlock \
+              tools/EldenUnlock/tests/test_elden_unlock_core.cpp \
+              -o "$OUT/test_elden_unlock_core"
+            "$OUT/test_elden_unlock_core"
+          fi
+
+      - name: Run macOS swiftc CLI regression tests (TestEldenOtaVerifyCli)
+        run: python3 -m unittest tests.test_elden_ota -v
+
+      - name: Dry-run zero-proprietary-firmware toolkit release packager
+        run: bash scripts/package_toolkit_release.sh --version ci-smoke --out "$RUNNER_TEMP/elden-release" --skip-build

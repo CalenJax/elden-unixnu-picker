@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Build & package a zero-proprietary-firmware companion toolkit & read-only
+# self-check bundle for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+#
+# Usage:
+#   bash scripts/package_toolkit_release.sh [--version <tag>] [--out <dir>] [--skip-build] [--npu]
+# --npu requires verified pack-npu archives already in --out.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+VERSION="v1.0.0-elden"
+OUT_DIR="$REPO_ROOT/.build/release"
+SKIP_BUILD=0
+NPU=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) VERSION="$2"; shift 2 ;;
+    --out) OUT_DIR="$2"; shift 2 ;;
+    --npu) NPU=1; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    -h|--help)
+      sed -n '2,8p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+PATCH_BASE=v1.0.0
+UPSTREAM_REV=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+if [ "$NPU" -eq 1 ]; then
+  if [ "$SKIP_BUILD" -eq 1 ]; then
+    echo "NPU releases require a built Toolkit" >&2
+    exit 2
+  fi
+  python3 -B "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" verify --dist "$OUT_DIR"
+  python3 - "$OUT_DIR/prebuilt-manifest.json" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    manifest = json.load(f)
+if (manifest.get("upstream_commit") != "4c19514fc7847b5dd0d81e6828c0347e28923fb3" or
+        manifest.get("npu") != {"abi": 1, "default_enabled": False}):
+    raise SystemExit("Expected matching pack-npu archives in --out")
+PYTHON
+  if [ "$VERSION" = "v1.0.0-elden" ]; then VERSION=v1.0.0-elden-toolkit-npu; fi
+fi
+if [[ "$VERSION" == v0.17.* ]]; then
+  if [ "$NPU" -eq 1 ]; then
+    echo "NPU releases require a v1 version" >&2
+    exit 2
+  fi
+  PATCH_BASE=v0.17.0
+  UPSTREAM_REV=8ba1bacd
+elif [[ "$VERSION" != v1.* ]] && [ "$NPU" -eq 1 ]; then
+  echo "NPU releases require a v1 version" >&2
+  exit 2
+fi
+
+PKG_NAME="legion-y700-gen4-macos-toolkit-${VERSION}-macos-arm64"
+STAGE_PARENT="$(mktemp -d "${TMPDIR:-/tmp}/elden-release-XXXXXX")"
+STAGE="$STAGE_PARENT/$PKG_NAME"
+trap 'rm -rf "$STAGE_PARENT"' EXIT
+
+mkdir -p "$OUT_DIR" \
+  "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" "$STAGE/tools/EldenPowerKeySleep" \
+  "$STAGE/scripts/builder" "$STAGE/scripts/installer" "$STAGE/scripts/multiboot" \
+  "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches" "$STAGE/docs" "$STAGE/templates"
+
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  if [ "$(uname -s)" != "Darwin" ]; then
+    echo "ERROR: Building macOS arm64 companion binaries requires macOS (or pass --skip-build for scripts-only dry-run)." >&2
+    exit 1
+  fi
+  echo "==> [1/4] Building all 6 arm64 companion tools..."
+  bash "$REPO_ROOT/tools/EldenHaptics/build_elden_haptic.sh" --out "$STAGE/tools/EldenHaptics"
+  bash "$REPO_ROOT/tools/EldenOta/build_elden_ota.sh" --out "$STAGE/tools/EldenOta"
+  bash "$REPO_ROOT/tools/EldenStatus/build_elden_status.sh" --out "$STAGE/tools/EldenStatus"
+  bash "$REPO_ROOT/tools/EldenKeyboard/build_elden_keyboard.sh" --out "$STAGE/tools/EldenKeyboard"
+  bash "$REPO_ROOT/tools/EldenUnlock/build_elden_unlock.sh" --out "$STAGE/tools/EldenUnlock"
+  bash "$REPO_ROOT/tools/EldenPowerKeySleep/build_elden_powerkey_sleep.sh" --out "$STAGE/tools/EldenPowerKeySleep"
+  # Remove build intermediates (.o, test binaries, dSYM) before packaging
+  rm -rf \
+    "$STAGE/tools/EldenUnlock/"*.o \
+    "$STAGE/tools/EldenUnlock/test_elden_unlock_core" \
+    "$STAGE/tools/EldenUnlock/test_elden_unlock_core.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_admin_mechanism" \
+    "$STAGE/tools/EldenUnlock/test_admin_mechanism.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_display_state" \
+    "$STAGE/tools/EldenUnlock/test_display_state.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_admin_policy" \
+    "$STAGE/tools/EldenUnlock/test_admin_policy.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_settings_session" \
+    "$STAGE/tools/EldenUnlock/test_settings_session.dSYM"
+fi
+
+echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."
+cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
+cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
+cp "$REPO_ROOT/elden.py" "$STAGE/"
+cp "$REPO_ROOT/Elden一键向导.command" "$STAGE/"
+cp "$REPO_ROOT/tools/EldenStatus/org.elden.npud.plist" "$STAGE/tools/EldenStatus/"
+cp "$REPO_ROOT/tools/EldenStatus/org.elden.refreshd.plist" "$STAGE/tools/EldenStatus/"
+cp "$REPO_ROOT/tools/EldenUnlock/org.elden.unlockd.plist" "$STAGE/tools/EldenUnlock/"
+cp "$REPO_ROOT/tools/EldenUnlock/restore_authdb.sh" "$STAGE/tools/EldenUnlock/"
+cp "$REPO_ROOT/tools/EldenPowerKeySleep/org.elden.powerkey-sleep.plist" "$STAGE/tools/EldenPowerKeySleep/"
+cp "$REPO_ROOT/tools/EldenPowerKeySleep/install_powerkey_sleep.sh" "$STAGE/tools/EldenPowerKeySleep/"
+
+for sc in \
+  check_firmware_pins.py \
+  collect_blackbox_logs.sh \
+  elden-assemble-linux.py \
+  elden-assemble-macos.py \
+  elden-installer-prep.py \
+  elden-sign-boot.py \
+  elden_avb_downgrade_diag.py \
+  elden_gpt_carve.py \
+  elden_identity.py \
+  elden_multiboot.py \
+  elden_powerkey_sleep.c \
+  elden_resign_testkey_chain.py \
+  elden_runtime.py \
+  elden_sensor_pack.py \
+  prepare_stage2b.py \
+  patch_invariants.py \
+  verify_release.py \
+  split_elden_patch.py \
+  tablet_selfcheck.py \
+  restore_android_boot.sh
+do
+  cp "$REPO_ROOT/scripts/$sc" "$STAGE/scripts/"
+done
+cp "$REPO_ROOT/scripts/builder/elden-compile-driver.sh" "$STAGE/scripts/builder/"
+cp "$REPO_ROOT/scripts/builder/elden-pack-boot.sh" "$STAGE/scripts/builder/"
+cp "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" "$STAGE/scripts/builder/"
+cp "$REPO_ROOT/scripts/installer/"*.py "$STAGE/scripts/installer/"
+cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
+
+cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
+cp -R "$REPO_ROOT/boards/elden/"* "$STAGE/boards/elden/"
+cp -R "$REPO_ROOT/patches/${PATCH_BASE}-elden" "$STAGE/patches/"
+cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/MULTI_OS_GUIDE.zh.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/MULTI_OS_COEXISTENCE_SPEC.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/PREBUILT_AND_INSTALLER_SPEC.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/TROUBLESHOOTING.md" "$STAGE/docs/"
+cp "$REPO_ROOT/docs/USB_HOST_DEBUG_SPEC.md" "$STAGE/docs/"
+cp "$REPO_ROOT/templates/recipe.example.toml" "$STAGE/templates/"
+cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/SECURITY.md" "$STAGE/"
+
+cat > "$STAGE/README-TOOLKIT.md" <<EOF
+# Legion Y700 Gen 4 (TB322FC / elden) 配套工具包 / Companion Toolkit (${VERSION})
+
+> **零专有文件声明 / Zero Proprietary Binaries**：本压缩包仅包含 \`BSD-2-Clause-Patent\` 开源协议的 macOS arm64 配套工具、只读刷前体检脚本、板级配置与基于上游 \`onepluspad-2pro-macos\` \`${PATCH_BASE}\` (\`${UPSTREAM_REV}\`) 的纯文本补丁集；**不含**任何苹果 macOS 系统镜像或联想/高通专有固件。
+>
+> This archive ships **ONLY** open-source (\`BSD-2-Clause-Patent\`) macOS arm64 utilities, read-only pre-flight scripts, board metadata, and pure-text patches on top of upstream \`${PATCH_BASE}\` (\`${UPSTREAM_REV}\`). It contains **NO** Apple macOS binaries, **NO** Lenovo/Qualcomm firmware blobs, and **NO** Firehose programmers.
+
+---
+
+## 中文快速指南
+
+### 1. 包含的 6 套预编译 macOS arm64 配套工具（\`tools/\`，不强行预装在系统镜像中）
+解压后直接运行统一交互脚本按需选装、卸载或管理自启：
+\`\`\`bash
+bash tools/install_elden_toolkit.sh                  # 中文交互式菜单
+bash tools/install_elden_toolkit.sh --status         # 查看安装层级与自启状态
+bash tools/install_elden_toolkit.sh --install status,keyboard,powerkey,ota
+\`\`\`
+- \`tools/EldenStatus/EldenStatus.app\`（应用级，默认不自启）+ elden-npud（实验性 NPU 加速默认关闭，需要配套内核和 Metal 驱动）+ \`elden-refreshd\`（系统级 LaunchDaemon，默认自启）：菜单栏控制中心（60–165Hz 自适应刷新率、80%/40–60%/旁路充放保护、固件限充检测与一键解除、四档手电筒、旋转锁、PD/PPS 双口功率与温控实时显示）
+- \`tools/EldenKeyboard/EldenKeyboard.app\`（应用级，默认不自启）：8.8 寸屏专用 6 行液态玻璃浮动软键盘（内核虚拟 HID，免辅助功能弹窗）
+- \`tools/EldenOta/elden-ota\`（系统级 CLI）+ \`org.elden.boot-healthy.plist\`（登录一次性打卡，非常驻）：免 9008 机内 \`BOOT.BIN\` 原子级更新与 \`BOOT.PREV.BIN\` 自动回滚工具
+- \`tools/EldenHaptics/elden-haptic\`（系统级 CLI，无自启）：免 sudo 双线性马达震动反馈命令行工具
+- \`tools/EldenUnlock/\`（强系统级锁屏插件，默认不改 AuthorizationDB）：触控 PIN/图案锁屏插件 + 1 秒还原脚本 \`restore_authdb.sh\`
+- \`tools/EldenPowerKeySleep/elden-powerkey-sleep\`（系统级 LaunchDaemon，默认自启）+ \`install_powerkey_sleep.sh\`：电源键息屏/瞬时锁屏守护进程（解决 \`disablesleep 1\` 或外接 USB 扩展坞抑制深睡时的电源键息屏问题）
+- \`scripts/collect_blackbox_logs.sh\`：黑匣子日志一键采集与脱敏脚本（读取 \`machdep.sm8750_last_reset\` / \`last_panic\` / \`last_console\` 三大硬件黑匣子 + \`dmesg\` + 硬件遥测）
+- \`scripts/elden_sensor_pack.py\`：TB322FC 传感器配置包（\`EFI/DARWIN/erhai-sensors.pack\`）生成与校验脚本（从本机 \`vendor_a\` 与可选 \`persist\` 打包，解决首次装机后自动旋转与自动亮度不工作）
+- \`templates/recipe.example.toml\`：自定义开机用户名/密码与纯净原生引导（\`--clean-setup\`）配置模板
+- \`docs/FIRST_INSTALL.md\`：从零构建与 9008 首次安装完整手册（含 GKI v4 签包、\`.259/.358\` 免降级 LUN4 重签 \`elden_resign_testkey_chain.py\`、\`elden_gpt_carve.py\` 分区雕刻与 \`prepare_stage2b.py\` 刷机产物打包）
+- \`docs/MULTI_OS_GUIDE.zh.md\` + \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`：中文多系统安装教程、架构规范与工具包（支持 Android / macOS / Mainline Linux Tier 1 组合及实验性 iPadOS / WOA 规划、LUN0 4K GPT 规划、\`unixnu.toml\` 菜单、单 \`boot_a\` Stage 0 挂载与无损还原）
+- \`docs/PREBUILT_AND_INSTALLER_SPEC.md\` + \`scripts/elden-installer-prep.py\` + \`scripts/installer/\`：方案 A 零 Linux 预编译组装与方案 B 机内离线/在线安装器编排工具
+- \`docs/TROUBLESHOOTING.md\`：刷前诊断（含 \`elden_avb_downgrade_diag.py\` AVB/ABL/MBN 离线体检）、锁屏睡眠排障、AVB \`rollback_index\`（Android 15/16）、固件指纹与分区 QDL 报错速查排障手册
+- \`docs/USB_HOST_DEBUG_SPEC.md\`：平板 USB-C 主机/设备调试手册（Android \`adb/fastboot/9008\`、iPhone \`usbmuxd\`、串口开发板与 \`en1\` CDC-NCM 互连）
+
+### 2. 刷机前只读体检（12+256 / 16+512、多版 ZUXOS 通用）
+先备份原厂 \`boot_a.img\`（或当前激活的 \`boot_b.img\`）与分区表，再运行（不同 ZUXOS 版本会自动按联想证书链核验；报错处理见 \`docs/TROUBLESHOOTING.md\`）：
+\`\`\`bash
+python3 scripts/elden-sign-boot.py inspect <原厂boot镜像>
+python3 scripts/elden-sign-boot.py verify <原厂boot镜像>
+python3 scripts/check_firmware_pins.py --fw-root <本机提取的固件目录> --require-video --require-audio
+\`\`\`
+
+### 3. 应用 \`${PATCH_BASE}-elden\` 子系统补丁集
+\`\`\`bash
+git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+git checkout ${UPSTREAM_REV}
+git apply <本工具包目录>/patches/${PATCH_BASE}-elden/*.patch
+cp -r <本工具包目录>/boards/elden boards/
+\`\`\`
+
+---
+
+## English Quick Guide
+
+### 1. Included Pre-Built macOS arm64 Utilities (\`tools/\`)
+- \`tools/EldenStatus/EldenStatus.app\` + \`elden-refreshd\`: Menu bar control center with elden-npud (experimental NPU off by default, requires matching kernel and Metal driver) (60–165 Hz adaptive refresh, 80%/40–60%/bypass charge limits, firmware charge-limit detection & one-click unlock, 4-level rear torch, rotation lock, live PD/PPS dual-port power & thermal telemetry)
+- \`tools/EldenKeyboard/EldenKeyboard.app\`: 6-row Liquid Glass floating keyboard via Kernel Virtual HID (zero TCC prompts)
+- \`tools/EldenOta/elden-ota\` + \`org.elden.boot-healthy.plist\`: Atomic on-device \`BOOT.BIN\` updater & UEFI \`BOOT.PREV.BIN\` auto-rollback helper
+- \`tools/EldenHaptics/elden-haptic\`: Zero-sudo dual AW86937 linear haptics CLI
+- \`tools/EldenUnlock/\`: PIN/pattern touch lockscreen AuthorizationPlugin + 1-second \`restore_authdb.sh\` recovery
+- \`tools/EldenPowerKeySleep/elden-powerkey-sleep\` + \`install_powerkey_sleep.sh\`: Power-key display-sleep & instant-lock daemon (restores physical power-key screen-off when \`disablesleep 1\` or USB Host/DP dock sleep hold is active)
+- \`docs/FIRST_INSTALL.md\`: End-to-end first-time EDL 9008 install & reproducible stage2b packaging guide (including \`elden_sensor_pack.py\` for auto-rotation & ALS, GKI v4 boot signing, \`.259/.358\` LUN4 zero-downgrade \`elden_resign_testkey_chain.py\`, \`elden_gpt_carve.py\`, and \`prepare_stage2b.py\`)
+- \`docs/MULTI_OS_COEXISTENCE_SPEC.md\` + \`scripts/elden_multiboot.py\`: Multi-OS coexistence spec & CLI toolkit (Android / macOS / Mainline Linux Tier 1 presets plus opt-in experimental iPadOS / WOA planning, 4K LUN0 GPT planner, \`unixnu.toml\` menu builder, single-\`boot_a\` Stage 0 hook/unhook, and offline \`doctor\`)
+- \`docs/PREBUILT_AND_INSTALLER_SPEC.md\` + \`scripts/elden-installer-prep.py\` + \`scripts/installer/\`: Plan A zero-Linux prebuilt assembly and Plan B on-device installer orchestration helpers
+- \`docs/TROUBLESHOOTING.md\`: Troubleshooting guide for sleep/lockscreen debugging, offline AVB/ABL/MBN diagnostics (\`elden_avb_downgrade_diag.py\`), AVB \`rollback_index\` (Android 15/16), firmware pins, and QDL/partition errors
+- \`docs/USB_HOST_DEBUG_SPEC.md\`: Tablet-as-USB-Debugger guide (Android \`adb/fastboot/9008\`, iPhone \`usbmuxd\`, USB-UART boards, and \`en1\` CDC-NCM PC debugging)
+
+### 2. Read-Only Pre-Flight Check (12+256 / 16+512, Multi-ZUXOS)
+Back up your stock \`boot_a.img\` (or active \`boot_b.img\`) and partition table first, then run (unlisted Lenovo ZUXOS batches are verified automatically via the Lenovo certificate chain; see \`docs/TROUBLESHOOTING.md\` if any check flags an issue):
+\`\`\`bash
+python3 scripts/elden-sign-boot.py inspect <your-stock-boot-img>
+python3 scripts/elden-sign-boot.py verify <your-stock-boot-img>
+python3 scripts/check_firmware_pins.py --fw-root <your-extracted-fw-dir> --require-video --require-audio
+\`\`\`
+
+### 3. Apply the \`${PATCH_BASE}-elden\` Patch Series
+\`\`\`bash
+git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
+git checkout ${UPSTREAM_REV}
+git apply <this-bundle>/patches/${PATCH_BASE}-elden/*.patch
+cp -r <this-bundle>/boards/elden boards/
+\`\`\`
+EOF
+
+echo "==> [3/4] Running strict zero-proprietary-firmware & privacy audit on staged bundle..."
+BAD_FILES=$(find "$STAGE" -type f | grep -iE '\.(img|sparse|dmg|pkg|ipsw|bin|mbn|elf|fw|fat|fd|dtb|dtbo|raw|zst|pem|key)$|BOOT\.BIN' || true)
+if [ -n "$BAD_FILES" ]; then
+  echo "ERROR: Forbidden binary/proprietary files found in release stage:" >&2
+  echo "$BAD_FILES" >&2
+  exit 1
+fi
+PRIV_HITS=$(python3 - "$STAGE" <<'PY'
+import re, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+pat = re.compile(r"/Users/(?!Shared\b)[A-Za-z0-9._-]+|192\.168\.\d+\.\d+")
+hits = []
+for sub in ("scripts", "config", "boards", "patches", "docs"):
+    root = stage / sub
+    if not root.exists():
+        continue
+    for p in root.rglob("*"):
+        if not p.is_file():
+            continue
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        for m in pat.finditer(txt):
+            # Ignore example RFC1918 docs in README/comments only if needed; keep strict here
+            hits.append(f"{p.relative_to(stage)}: {m.group(0)}")
+if hits:
+    print("\n".join(hits[:20]))
+PY
+)
+if [ -n "$PRIV_HITS" ]; then
+  echo "ERROR: Private path/IP leaked into release stage:" >&2
+  echo "$PRIV_HITS" >&2
+  exit 1
+fi
+echo "PASS: zero proprietary binaries and zero private identifiers in stage."
+
+echo "==> [4/4] Creating tar.gz archive & SHA256SUMS.txt..."
+ARCHIVE="$OUT_DIR/${PKG_NAME}.tar.gz"
+COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
+(
+  cd "$OUT_DIR"
+  shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
+)
+
+(
+  sums=(SHA256SUMS.txt)
+  for file in PREBUILT-SHA256SUMS elden-installer-gki-v4.sha256; do
+    if [ -f "$OUT_DIR/$file" ]; then
+      sums+=("$file")
+    fi
+  done
+  (cd "$OUT_DIR" && shasum -a 256 -c "${sums[@]}")
+  if [ "$NPU" -eq 1 ]; then
+    cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
+## 联想拯救者 Y700 四代 macOS 配套工具包 ${VERSION}
+
+状态中心新增实验性 NPU 加速。安装配套的 v1 内核、Metal 驱动和状态中心后，可以在功耗模式下方反复开关，无需重启。每次启动默认关闭。只有部分矩阵计算适用，实际速度取决于工作负载。旧系统或服务未就绪时开关不可用。
+
+### Plain-Language Summary
+
+The optional NPU switch in EldenStatus requires matching v1 kernel and Metal components. It starts off, applies to eligible matrix operations, and can be toggled without rebooting. Use the matching verified prebuilt archives for local assembly.
+
+### SHA-256
+
+\`\`\`text
+$(cd "$OUT_DIR" && cat "${sums[@]}")
+\`\`\`
+EOF
+    exit 0
+  fi
+  cat > "$OUT_DIR/RELEASE_NOTES.md" <<EOF
+## 联想拯救者 Y700 四代（TB322FC）macOS 配套工具包 — \`${VERSION}\`
+
+基于上游 v1.0.0 基线重新打包全套预编译组件与 6 款 Mac 端配套工具，适用于 macOS 27.3。现有用户可直接通过机内更新升级启动文件并更新配套工具，无需重装系统。
+
+- 息屏、锁屏与休眠分离：支持按电池/插电分别设置电源键动作、定时休眠、息屏后音频/文件传输后台保活、快速回亮及自动息屏后的触控密码解锁。
+- 外接显示器与双口体验修复：外接屏切换不支持的分辨率时自动回退防卡死；长边口接纯视频线时自动把短边口切换为外设通道；内屏触控绑定跳过外接屏。
+- 显示与输入体验提升：修复 250% 缩放显示对齐、固定刷新率持久同步、触控板防误触与权限提示；连接实体键盘时自动隐藏虚拟键盘，并改善浏览器与应用输入框焦点的自动唤起。
+- 隔空投送（AirDrop）打通双向收发，性能模式交由系统动态调频。
+- 风险提示：内置 TF / microSD 卡槽已默认开启写入，目前仅在单张 exFAT 卡上做过小文件测试，持续写入、重插持久性与睡眠唤醒场景尚未全面实测，请先备份数据并在拔卡前安全弹出。
+
+**实机验证版本编号**：**\`b80c3c3f\`**（沿用的 macOS 27.3 系统基线）。
+
+### Plain-Language Summary
+
+This release rebuilds the v1.0.0 prebuilt archives and all 6 macOS arm64 companion utilities for macOS 27.3. Existing installations can update in place without reinstalling.
+
+- Separated display-off, lock, and sleep policies per power source, timed sleep, background keep-running for audio/file transfers, quick-wake, and touch unlock after auto-sleep.
+- External display mode-switch rollback to prevent freezes, automatic short-edge USB host handoff on DP-only cables, and built-in touch isolation from external monitors.
+- 250% scaling alignment fix, persistent fixed refresh-rate sync, touchpad permission alerts, automatic on-screen keyboard suppression when a physical keyboard is connected, and improved focus tracking.
+- Native AirDrop verified in Everyone mode and kernel-managed dynamic frequency scaling in performance mode.
+- Warning: built-in microSD writes are enabled by default and only small-file checks on one exFAT card have been run so far; back up important data and always eject safely before removal.
+
+**Hardware-verified build**: **\`b80c3c3f\`** (existing macOS 27.3 baseline).
+
+### 文件校验值（SHA-256）
+
+\`\`\`text
+$(cd "$OUT_DIR" && cat "${sums[@]}")
+\`\`\`
+EOF
+)
+
+ls -lh "$ARCHIVE" "$OUT_DIR/SHA256SUMS.txt" "$OUT_DIR/RELEASE_NOTES.md"
+echo "PASS ✅ Packaged $ARCHIVE"

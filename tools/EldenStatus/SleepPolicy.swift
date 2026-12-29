@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+import Foundation
+
+enum ShortPress: Int32, Codable, CaseIterable {
+    case sleep = 0, display = 1, lock = 2
+}
+
+struct SleepProfile: Codable, Equatable {
+    var key = ShortPress.sleep
+    var idleSeconds = 0       // 0 leaves display idle to macOS
+    var sleepSeconds = -1     // -1 follows macOS, 0 holds indefinitely
+
+    init() {}
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        key = try fields.decodeIfPresent(ShortPress.self, forKey: .key) ?? .sleep
+        idleSeconds = try fields.decodeIfPresent(Int.self, forKey: .idleSeconds) ?? 0
+        sleepSeconds = try fields.decodeIfPresent(Int.self, forKey: .sleepSeconds) ?? -1
+        guard idleSeconds >= 0, sleepSeconds >= -1 else { throw CocoaError(.fileReadCorruptFile) }
+    }
+}
+
+struct SleepSettings: Codable, Equatable {
+    static let url = URL(fileURLWithPath: "/Users/Shared/elden-sleep.json")
+    var battery = SleepProfile()
+    var plugged = SleepProfile()
+    var keepRunning = false
+    var displayRequest: TimeInterval?
+    var sleepAt: TimeInterval?
+    var protectTransfers = false
+    var protectAudio = false
+    var saveAtLowCharge = false
+    var wakeWithKeyboard = false
+
+    init() {}
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        battery = try fields.decodeIfPresent(SleepProfile.self, forKey: .battery) ?? SleepProfile()
+        plugged = try fields.decodeIfPresent(SleepProfile.self, forKey: .plugged) ?? SleepProfile()
+        keepRunning = try fields.decodeIfPresent(Bool.self, forKey: .keepRunning) ?? false
+        displayRequest = try fields.decodeIfPresent(TimeInterval.self, forKey: .displayRequest)
+        sleepAt = try fields.decodeIfPresent(TimeInterval.self, forKey: .sleepAt)
+        protectTransfers = try fields.decodeIfPresent(Bool.self, forKey: .protectTransfers) ?? false
+        protectAudio = try fields.decodeIfPresent(Bool.self, forKey: .protectAudio) ?? false
+        saveAtLowCharge = try fields.decodeIfPresent(Bool.self, forKey: .saveAtLowCharge) ?? false
+        wakeWithKeyboard = try fields.decodeIfPresent(Bool.self, forKey: .wakeWithKeyboard) ?? false
+    }
+
+    func saving(_ s: SleepSample) -> Bool {
+        saveAtLowCharge && !s.plugged && (0...10).contains(s.percent)
+    }
+
+    func idleDue(_ s: SleepSample) -> Bool {
+        var idle = (s.plugged ? plugged : battery).idleSeconds
+        if saving(s) { idle = idle > 0 ? min(idle, 120) : 120 }
+        return s.displayOn && idle > 0 && s.idle >= Double(idle)
+    }
+
+    func save() throws {
+        try JSONEncoder().encode(self).write(to: Self.url, options: .atomic)
+    }
+
+    static func load() throws -> Self {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd == -1 && errno == ENOENT { return Self() }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              let data = try file.read(upToCount: 8192), data.count < 8192 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return try JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+enum SleepTimerState: String, Codable {
+    case blanking, dark, requested, interrupted, docked, expired, failed
+}
+
+struct SleepReport: Codable, Equatable {
+    static let url = URL(fileURLWithPath: "/var/run/elden-sleep-state.json")
+    var pid = getpid()
+    var keyMode: ShortPress?
+    var hold = false
+    var transfer = false
+    var audio = false
+    var saving = false
+    var peripheral = false
+    var docked = false
+    var lastTimer: TimeInterval?
+    var timerState: SleepTimerState?
+    var lastDisplay: TimeInterval?
+    var error: String?
+
+    static func read() -> Self? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
+struct SleepSample {
+    var time: TimeInterval
+    var uptime: TimeInterval
+    var displayOn: Bool
+    var plugged: Bool
+    var percent: Int
+    var idle: TimeInterval
+    var docked = false
+    var keyPending = false
+    var displayBusy = false
+    var transferring = false
+    var playing = false
+    var keyboardOrMouse = false
+    var peripheralInput = false
+}
+
+struct SleepDecision: Equatable {
+    enum Action { case none, blank, wake, sleep }
+    var key: ShortPress
+    var hold: Bool
+    var action = Action.none
+}
+
+struct SleepPolicy {
+    private var darkSince: TimeInterval?
+    private var lastSource: Bool?
+    private var lastBlank: TimeInterval?
+    private var sleepRequested: TimeInterval?
+    private var retryAfter = -Double.infinity
+    private(set) var handledTimer: TimeInterval?
+    private(set) var timerState: SleepTimerState?
+    private(set) var handledDisplay: TimeInterval?
+
+    init(handledTimer: TimeInterval? = nil, timerState: SleepTimerState? = nil, handledDisplay: TimeInterval? = nil) {
+        self.handledTimer = handledTimer
+        self.timerState = timerState
+        self.handledDisplay = handledDisplay
+    }
+
+    mutating func sleepRejected(at uptime: TimeInterval) {
+        if timerState == .requested { timerState = .failed }
+        sleepRequested = nil
+        retryAfter = uptime + 60
+    }
+
+    // Persist both stages so a restart between display sleep and system sleep
+    // can finish a pending timer or recognize a user who has already woken it.
+    private mutating func updateTimer(_ date: TimeInterval?, _ s: SleepSample) {
+        guard let date else {
+            handledTimer = nil
+            timerState = nil
+            return
+        }
+        guard date <= s.time else { return }
+        if date != handledTimer {
+            handledTimer = date
+            timerState = s.time - date < 30 ? .blanking : .expired
+        }
+        guard timerState == .blanking || timerState == .dark else { return }
+        if s.docked { timerState = .docked }
+        else if s.time - date >= 30 { timerState = .expired }
+        else if !s.displayOn { timerState = .dark }
+        else if timerState == .dark { timerState = .interrupted }
+        else if s.time - date >= 10 { timerState = .failed }
+    }
+
+    mutating func evaluate(_ cfg: SleepSettings, _ s: SleepSample,
+                           otherSleepHold: () -> Bool = { false }) -> SleepDecision {
+        let profile = s.plugged ? cfg.plugged : cfg.battery
+        let saving = cfg.saving(s)
+        let background = (cfg.protectTransfers && s.transferring) || (cfg.protectAudio && s.playing)
+        let listen = cfg.wakeWithKeyboard && s.keyboardOrMouse && !saving
+        let keep = !saving && (cfg.keepRunning || background || listen)
+        let delay = saving ? 60 : profile.sleepSeconds
+        let key = (keep || s.docked) && profile.key == .sleep ? ShortPress.display : profile.key
+        var result = SleepDecision(key: key, hold: keep || delay >= 0)
+
+        if s.displayOn {
+            if darkSince != nil {
+                retryAfter = -.infinity
+                lastBlank = s.uptime
+            }
+            darkSince = nil
+            sleepRequested = nil
+        } else if darkSince == nil || lastSource != s.plugged {
+            darkSince = s.uptime
+            sleepRequested = nil
+            lastBlank = nil
+        }
+        lastSource = s.plugged
+
+        updateTimer(cfg.sleepAt, s)
+        var immediate = false
+        if let date = cfg.displayRequest, date != handledDisplay, date <= s.time {
+            immediate = s.time - date <= 5
+            handledDisplay = date
+        }
+
+        if s.displayOn {
+            let due = cfg.idleDue(s) && !s.displayBusy
+            let canBlank = s.uptime - (lastBlank ?? -.infinity) >= 5
+            if !s.keyPending && (immediate || ((timerState == .blanking || due) && canBlank)) {
+                result.action = .blank
+                lastBlank = s.uptime
+            }
+            return result
+        }
+        guard !s.keyPending, let start = darkSince else { return result }
+        let elapsed = s.uptime - start
+        if listen && s.peripheralInput && elapsed >= 0.6 {
+            if timerState == .dark { timerState = .interrupted }
+            result.action = .wake
+            return result
+        }
+        if let sleepRequested {
+            if s.uptime - sleepRequested < 10 { result.hold = false }
+            return result
+        }
+        guard !s.docked else { return result }
+        let delayed = delay > 0 && !keep && elapsed >= Double(delay) && s.uptime >= retryAfter
+        if (timerState == .dark && elapsed >= 2) || (delayed && !otherSleepHold()) {
+            result.action = .sleep
+            result.hold = false
+            sleepRequested = s.uptime
+            if timerState == .dark { timerState = .requested }
+        }
+        return result
+    }
+}

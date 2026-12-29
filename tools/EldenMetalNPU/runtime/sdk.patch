@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+--- a/driver/MetalSPI.h
++++ b/driver/MetalSPI.h
+@@ -182,7 +182,7 @@
+ @interface _MTLResource : _MTLObjectWithLabel <MTLResource>
+ @end
+
+-@interface MTLTensorAuxiliaryPlaneDescriptorMap : NSObject
++@interface MTLTensorAuxiliaryPlaneDescriptorMap (EldenSPI)
+ @property (nonatomic, readonly) BOOL isEmpty;
+ @end
+ @interface MTLTensorDescriptor (SPI)
+--- a/driver/Tensor.mm
++++ b/driver/Tensor.mm
+@@ -202,7 +202,7 @@
+                    strides:(MTLTensorExtents *)strides {
+     [self replaceSlice:{origin, size} withBytes:bytes strides:strides];
+ }
+-- (void)replaceSliceOrigin:(MTLTensorExtents *)origin sliceDimensions:(MTLTensorExtents *)size plane:(NSInteger)plane
++- (void)replaceSliceOrigin:(MTLTensorExtents *)origin sliceDimensions:(MTLTensorExtents *)size plane:(MTLTensorPlaneType)plane
+                  withBytes:(const void *)bytes strides:(MTLTensorExtents *)strides {
+     if (plane) return logRefusal(@"a plane that the tensor does not have");
+     [self replaceSlice:{origin, size} withBytes:bytes strides:strides];
+@@ -215,7 +215,7 @@
+     [self getBytes:bytes strides:strides fromSlice:{origin, size}];
+ }
+ - (void)getBytes:(void *)bytes strides:(MTLTensorExtents *)strides fromSliceOrigin:(MTLTensorExtents *)origin
+-    sliceDimensions:(MTLTensorExtents *)size plane:(NSInteger)plane {
++    sliceDimensions:(MTLTensorExtents *)size plane:(MTLTensorPlaneType)plane {
+     if (plane) return logRefusal(@"a plane that the tensor does not have");
+     [self getBytes:bytes strides:strides fromSlice:{origin, size}];
+ }
+--- a/driver/Pipeline.mm
++++ b/driver/Pipeline.mm
+@@ -642,7 +642,7 @@
+ - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)size { return size.width * size.height * size.depth * _imageblockBytes; }
+ - (MTLComputePipelineReflection *)reflection { return _reflection; }
+ - (MTLSize)requiredThreadsPerThreadgroup { return _requiredThreads; }
+-- (NSInteger)forwardProgressUsage { return 0; }
++- (MTLForwardProgressUsage)forwardProgressUsage { return (MTLForwardProgressUsage)0; }
+
+ - (AdrenoComputePipeline *)pipelineForCodedTextures:(uint64_t)codedTextures in:(Recording &)recording {
+     if (codedTextures == _kernel.arguments.codedTextures) return self;
+--- a/driver/TransferCommon.inc
++++ b/driver/TransferCommon.inc
+@@ -130,11 +130,11 @@
+ - (void)copyFromTensor:(id<MTLTensor>)source
+              sourceOrigin:(MTLTensorExtents *)sourceOrigin
+          sourceDimensions:(MTLTensorExtents *)sourceDimensions
+-              sourcePlane:(NSInteger)sourcePlane
++              sourcePlane:(MTLTensorPlaneType)sourcePlane
+                  toTensor:(id<MTLTensor>)destination
+         destinationOrigin:(MTLTensorExtents *)origin
+     destinationDimensions:(MTLTensorExtents *)dimensions
+-         destinationPlane:(NSInteger)plane {
++         destinationPlane:(MTLTensorPlaneType)plane {
+     if (sourcePlane || plane) return [self refuse:_cmd];           // only the first, the data, exists
+     [self copyFromTensor:source sourceSlice:{sourceOrigin, sourceDimensions} toTensor:destination destinationSlice:{origin, dimensions}];
+ }

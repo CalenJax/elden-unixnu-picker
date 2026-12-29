@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -10500,8 +10500,20 @@
+    enum a6xx_threadsize thrsz_cs = dev->physical_device->info->props.supports_double_threadsize ? thrsz : THREAD128;
+    bool z_column_order = ir3_cs_z_column_order(v, local_size, num_groups);
+    unsigned tile_height = ir3_cs_wg_tile_height(local_size[1], z_column_order);
++
++   unsigned tile_width = 4;
++   // Keep the per-tile working set small for large row-major 2D kernels.
++   // Do not alter local IDs, threadgroup dimensions or the order inside a group.
++   if (CHIP == A8XX && num_groups && num_groups[2] == 1 &&
++       num_groups[0] >= 16 && num_groups[1] >= 16 &&
++       local_size[2] == 1 && local_size[0] == 16 &&
++       local_size[1] == 16 &&
++       !v->has_barrier && !v->cs.writes_3d_image) {
++      tile_width = 2;
++      tile_height = 2;
++   }
+    return SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0), .threadsize = thrsz_cs,
+-                         .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = 4, .wgtileheight = tile_height);
++                         .workgrouprastorderzfirsten = z_column_order, .wgtilewidth = tile_width, .wgtileheight = tile_height);
+ }
+
+ template <chip CHIP>

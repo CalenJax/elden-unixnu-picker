@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Pure Lenovo Legion Y700 Gen 4 (TB322FC / elden) vendor firmware metadata.
+# Pure Lenovo TB322FC entries only. Users extract all blobs from their own tablet.
+release = "TB322FC_ZUXOS_1.5.10"
+stock_license = "LicenseRef-Lenovo-TB322FC-Stock"
+stock_license_note = "Original vendor firmware extracted locally from Lenovo TB322FC vendor_a and modem_a partitions."
+
+[[file]]
+path = "WCN7860/amss20.bin"
+image = "modem_a.img"
+member = "/image/peach/amss20.bin"
+size = 6959168
+sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "WCN7860/phy_ucode20.elf"
+image = "modem_a.img"
+member = "/image/peach/phy_ucode20.elf"
+size = 290816
+sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "WCN7860/aux_ucode20.elf"
+image = "modem_a.img"
+member = "/image/peach/aux_ucode20.elf"
+size = 61440
+sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "WCN7860/bdwlan.elf"
+image = "modem_a.img"
+member = "/image/peach/bdwlan.elf"
+size = 125420
+sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "WCN7860/regdb.bin"
+image = "modem_a.img"
+member = "/image/peach/regdb.bin"
+size = 24278
+sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "WCN7860/qdss_trace_config_v2.cfg"
+image = "modem_a.img"
+member = "/image/peach/qdss_trace_config_v2.cfg"
+size = 6237
+sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "novatek/novatek_ts_csot_3k_fw.bin"
+image = "vendor_a.img"
+member = "/firmware/novatek_ts_csot_3k_fw.bin"
+size = 253952
+sha256 = "413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc"
+alt_sha256 = [
+  "1f8c12e827f42a0c84477549d451a49b99b1d2f51038f26489523c51f83b2bc6",
+]
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_gmu.bin"
+image = "vendor_a.img"
+member = "/firmware/gen80000_gmu.bin"
+size = 88896
+sha256 = "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
+license = "LicenseRef-LICENSE.qcom"
+
+[[file]]
+path = "Adreno830/gen80000_sqe.fw"
+image = "vendor_a.img"
+member = "/firmware/gen80000_sqe.fw"
+size = 111892
+sha256 = "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_aqe.fw"
+image = "vendor_a.img"
+member = "/firmware/gen80000_aqe.fw"
+size = 25340
+sha256 = "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20"
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "Adreno830/gen80000_zap.mbn"
+image = "vendor_a.img"
+member = "/firmware/gen80000_zap.mbn"
+size = 12088
+sha256 = "fe464b2249e03fbe9a60e14e5cc7f3747cabcec34d166bda22972678c7c2db47"
+alt_sha256 = [
+  "176c7933a93de47a5bd9ddac620ebfaa9747a9f460eba907cf1c5385d8a3a4dc",
+  "3ee30cc124903c930f87b0d003710c59cdd6ab09beb48e5a7847424d3aff3378",
+]
+license = "LicenseRef-Lenovo-TB322FC-Stock"
+
+[[file]]
+path = "Sm8750Video-elden/vpu35_4v.mbn"
+image = "vendor_a.img"
+member = "/firmware/vpu35_4v.mbn"
+size = 2392776
+sha256 = "a4ffc2ce4d35e0a7d3af8a5047a240ea2e00631dc933decc92037df14ecd1d3e"
+alt_sha256 = [
+  "65ef76383b70fbd6b6965660b6fb736b68317222523e40b93f7fb2b38a659fde",
+  "10ead4eae61ec6e499b957aee8c79376bffbcd5ce80c12430a39a29e43f6eedb",
+]
+license = "LicenseRef-Lenovo-TB322FC-Stock"

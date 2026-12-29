@@ -1,0 +1,418 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Structured Project Roadmap & Track Specs for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
+# Docs-as-Code single source of truth for chartered tracks, reference sources, safety gates,
+# and verifiable hardware acceptance criteria. Validated by scripts/check_docs_and_pitfalls.py.
+
+[meta]
+schema_version = 1
+updated_at = "2026-12-26"
+baseline_profile = "gpu_touch_wifi_usb_v017_dpuflip"
+baseline_sha8 = "b80c3c3f"
+
+# ============================================================================
+# Tier 1: Completed Foundation & Near-Term High ROI Tracks
+# ============================================================================
+
+# Active, in-progress, planned, and deferred tracks (full specs)
+
+[[tracks]]
+id = "touchpad_mode_switch"
+tier = "T1_near"
+priority = "P1"
+status = "in_progress"
+risk = "low"
+scope = ["kernel", "userspace"]
+title = "8.8-Inch Direct-Touch <-> Virtual Trackpad Instant Switch"
+summary = "EldenStatus embeds EldenPad for a panel-only toggle. Experiment #125 records motion, tap, scrolling and switching back in landscape. Remaining gestures and orientations need device checks."
+references = [
+  "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDTouchControl",
+  "repo:tools/EldenStatus/EldenStatus.swift",
+  "repo:tools/EldenKeyboard/EldenFullKeyboard.swift",
+]
+safety_gates = [
+  "Never break native direct-touch routing (preserve native-gop-display-builtin=1 and Pitfall #8)",
+  "Must work cleanly across all 4 auto-rotation orientations (0/90/180/270 deg)",
+]
+acceptance = [
+  "Instant toggle between direct touch and virtual trackpad via the EldenStatus panel only",
+  "Pointer hover, right-click, drag, and two-finger scroll verified across landscape & portrait",
+]
+
+[[tracks]]
+id = "apple_services_airdrop"
+tier = "T1_near"
+priority = "P1"
+status = "in_progress"
+risk = "low"
+scope = ["kernel", "userspace"]
+title = "Apple ID / iCloud / App Store & Native AirDrop (awdl0) Verification"
+summary = "Per-device DRID v2 IDENTITY.BIN persistence, 8/8 Apple service daemons UP, and Wave 10B KeyStore/SecureToken fixes (e0115d5c..ff9e80ec + UID 501 ;DisabledTags;SecureToken cleared) are complete. The v1.0.0-elden test build restored AirDrop discovery and verified file transfer both ways with a Mac in Everyone mode (#137–140). Secondary Apple ID sign-in remains optional."
+references = [
+  "upstream:tools/project_identity.py",
+  "ref:OPPO-Pad-Mini-macOS-Release/CHANGELOG.md (v0.3.0 per-device identity & AirDrop)",
+  "ref:UniXNU-drivers/AppleAuthStore",
+]
+safety_gates = [
+  "Never commit real device ECID, serial, MLB, or Wi-Fi/BT MAC addresses into the repository",
+  "Keep WCN7851 Wi-Fi 6 stability (0 Q6-SFR crashes, 0 SMMU bank 81 faults) under AWDL load",
+]
+acceptance = [
+  "Apple ID / App Store sign-in and app install verified on hardware",
+  "Bidirectional AirDrop file transfer verified with SHA-256 byte-for-byte match",
+]
+
+[[tracks]]
+id = "microsd_tf_reader"
+tier = "T3_long"
+priority = "P3"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel"]
+title = "Built-In microSD / TF Card Read/Write Validation"
+summary = "EldenSdhcDisk initially used read-only mode (experiment #72). Both dpuflip profiles now select elden-sdhc=2 for read/write access. Set elden-sdhc=1 for read-only access. A v0.17.0 image with the mode changed to 2 passed 4 KiB and 1 MiB readback on one exFAT card (experiment #141). Remount persistence, sustained writes, other cards and filesystems, hotplug and sleep/wake still need validation."
+references = [
+  "ref:elden-linux/kernel/storage (sdhci-msm TF patches & write-loss diagnostics)",
+]
+safety_gates = [
+  "Gate write support behind explicit verification due to known sdhci-msm write-loss reports on TB322FC",
+  "Zero interference with UFS root LUN0 or sleep/wake",
+]
+acceptance = [
+  "Stable microSD card detection, exFAT/APFS read verification, and hot-plug with zero data corruption",
+  "On backed-up test cards, verify checksums after sustained writes, safe removal and remount, and sleep/wake",
+]
+
+[[tracks]]
+id = "dualboot_ota_installer"
+tier = "T3_long"
+priority = "P2"
+status = "in_progress"
+risk = "medium"
+scope = ["firmware", "userspace", "infra"]
+title = "Seamless Multi-Boot, Dual-Slot Boot Guard & On-Device OTA/Installer"
+summary = "On-device macOS OTA + UEFI automatic crash-rollback DONE & verified on hardware (66a8afa9 -> ee5d8b62): hardware-fenced EldenEspDisk (/dev/disk2, LUN0 macos_esp LBA >= 6,000,000, root-only timed RW lease machdep.elden_esp_rw_lease, UNMAP forbidden, lock-free atomic CAS) + hardened elden-ota Swift CLI (atomic POSIX rename, F_FULLFSYNC + F_NOCACHE readback, MH_FILESET redline parity, EFI/DARWIN/BOOT.PREV.BIN UEFI auto-rollback slot + ErhaiBootMailbox clear-attempts + org.elden.boot-healthy.plist LaunchAgent, IDENTITY.BIN preservation, fsck_msdos -n) verified live end-to-end with zero 9008 flashes; Android dual-boot skipped by user preference."
+references = [
+  "upstream:tools/installer & tools/boot-switch",
+  "ref:OPPO-Pad-Mini-macOS-Release/tools/tablet/OPDUpdater & CHANGELOG.md (v0.3.2 SDAM Boot Guard)",
+  "ref:UniXNU",
+]
+safety_gates = [
+  "Absolute compliance with Route 1 Green Lock AVB (rb=0, flags=0, pubkey sha1 2597c218...) and sda1..sda15 protection",
+  "Verify automatic fallback to KNOWN_GOOD slot on simulated failed boot before release",
+]
+acceptance = [
+  "One-tap OS switch from macOS back to stock Android and safe ESP upgrade without data loss",
+]
+
+# ============================================================================
+# Performance & Power Efficiency Optimization Tracks (P1..P9)
+# Detailed baseline measurements, per-step plans, and negative counterexamples
+# live in docs/PERFORMANCE_OPTIMIZATION_SPEC.md.
+# ============================================================================
+
+[[tracks]]
+id = "perf_ufs_sdhc_storage"
+tier = "T2_mid"
+priority = "P1"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel"]
+title = "P4: UFS 4.1 (Link Gear / UTRIACR / WriteBooster / MCQ) & SDCC2 ADMA2/UHS-I"
+summary = "P4a/b audited (#80/#86) + P4c UFS 4.1 WriteBooster & dedicated pri-93 delivery DONE (011cc7e5 -> 06497e91 #95/#107): native-ufs-wb=1 runtime-only {0x0e,0x0f,0x10} + Hibern8 guard AND native-ufs-deliver=1 dedicated pri-93 4-worker pool + single-MMIO submit (irq2cb 12.36-12.54 us [-70%..-80%], RAND4K_Q16_RD 138.9K-140.4K IOPS [+36%, <1% jitter], 3x s2idle + 2x 64 MiB SHA-256 MATCH=YES); live UfsMcqCap=0x20e0071f (+0x1C000) & UfsHwVersion=0x60010000 confirmed UFSHCI 4.0 MCQ NO-GO/deferred; SDCC2 37.5 MHz 3.0V cap patch ready pending physical TF card."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P4)",
+  "upstream:drivers/soc/ufs/NativeUfs.cpp",
+  "upstream:drivers/soc/ufs/UfsAsyncQueue.h",
+  "upstream:drivers/soc/ufs/RootQueue.h",
+]
+safety_gates = [
+  "Zero UFS fatal/recovery errors and zero APFS corruption across stress and native-ufs-suspend=1 Hibern8 sleep/wake",
+  "Absolute compliance with LUN0 protected partitions sda1..sda15 redline",
+  "Gate EldenSdhc ADMA2/SDR104 behind completed physical TF card RO/RW reliability sign-off",
+]
+acceptance = [
+  "UFS 4.1 UniPro link gear/lanes and before/after sequential & 4K random Q1/Q32 benchmarks logged in experiments.jsonl",
+  "Zero regression in s2idle state=3 UFS Hibern8 suspend/resume",
+]
+
+[[tracks]]
+id = "perf_wifi_msi_eht"
+tier = "T2_mid"
+priority = "P1"
+status = "in_progress"
+risk = "medium"
+scope = ["kernel"]
+title = "P5: WCN7851 Wi-Fi Data Path GIC MSI Interrupts, TSO & 802.11be (EHT)"
+summary = "P5a+P5b+P5c DONE (97a08524 -> d05d2671 -> 7b76547f #88/#109): Traffic-adaptive WBM/RX polling + WifiIrq PCIe0 MSI (irq_lost=0, 1.361 ms min RTT) + Wave 13 1-copy direct-to-DMA TX (tx_opt=1: 100% direct 1-stream 204.6 Mbps, 4-stream 259.6 Mbps), proactive WBM2SW0 reap cutting no_buffer -71.3% (+143->+41), RX single-cluster memcpy (192.1/241.6 Mbps), and 250->2000 ms adaptive idle tick (0 Q6-SFR/SMMU faults); TSO/LRO and 802.11be (EHT) remain future work."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P5)",
+  "upstream:drivers/soc/wifi/Sm8750Wifi/Sm8750Wifi.cpp",
+  "upstream:drivers/soc/wifi/Sm8750Wifi/WifiDp.h",
+  "upstream:drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h",
+]
+safety_gates = [
+  "Zero Q6-SFR firmware crashes and zero SMMU bank 81 faults under sustained throughput and AWDL load",
+  "Preserve 5 GHz WPA3 roaming, native AirDrop (awdl0), and sm8750-wifi-sleepoff=2 sleep/wake",
+]
+acceptance = [
+  "Measurable drop in idle Wi-Fi wakeups/power and ICMP latency jitter, plus higher sustained iperf3/SMB throughput",
+]
+
+[[tracks]]
+id = "perf_dpu_ubwc_overlay"
+tier = "T3_long"
+priority = "P3"
+status = "in_progress"
+risk = "high"
+scope = ["kernel"]
+title = "P9: DPU UBWC 5.0 Compressed Zero-Copy Scanout & Multi-Plane YUV Overlay"
+summary = "P9a UBWC 5.0 DONE (d05d2671 #88): Upstream v0.15.0 DpuUbwc.h compressed zero-copy scanout verified live on TB322FC (5,046/5,046 = 100% compressed flips, 0 underruns, 2-LM singlePair cursor-ready=Yes, pixel-perfect gop-shot, s2idle state=3 PASS); multi-plane VIG YUV NV12 hardware video overlay remains future ABI work."
+references = [
+  "repo:docs/PERFORMANCE_OPTIMIZATION_SPEC.md (P9)",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.h",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuFlip.cpp",
+  "upstream:drivers/soc/display/Sm8750Dpu/DpuUbwc.h (v0.15.0)",
+]
+safety_gates = [
+  "Zero DPU underruns, zero LM0/LM1 seam artifacts, and intact 2-LM singlePair HW cursor",
+  "Preserve instant machdep.native_gop_flip_lossless and copy=2 fallback",
+]
+acceptance = [
+  "Verified UBWC compressed flip or hardware YUV overlay with lower measured 120/165 Hz display/video SystemLoad (W)",
+]
+
+[[tracks]]
+id = "prebuilt_macos_assembly"
+tier = "T1_near"
+priority = "P0"
+status = "done"
+risk = "medium"
+scope = ["audio", "build", "userspace", "infra", "docs"]
+title = "Plan A: Compliant Prebuilt Release Archives + macOS Native APFS & BOOT.BIN Assembly"
+summary = "DONE & LIVE-VERIFIED (f600f13c #118): (A1) decoupled aw882xx_acf.bin from compile-time AwProfile.h to runtime VFS load (/Library/Firmware/EldenAudio/aw882xx_acf.bin, z2 31b603b, ASan+UBSan, Docker/KC, and live post-s2idle stereo replay PASS); (A2) scripts/builder/elden-pack-prebuilt.py packs compliance-verified 13.1 MB elden-prebuilt-{boot,kernel,userland}.tar.zst (13,120,818 B, 0 Apple, 0 vendor FW, 0 host paths); (A3) scripts/elden-assemble-macos.py verified 28 s E2E natively on Apple Silicon macOS (hdiutil/diskutil apfs + 16 KiB-aligned Fletcher-64 UUID pinning + fsck_apfs + native clang macho-inventory 15,408/15,408 + collection.py + boot-build-kc.py -> verify_release PASS); plus Pitfall #69 PD charger s2idle fix (z2 60485b8, 42.82 s s2idle state=3 while charging PASS)."
+references = [
+  "repo:docs/PREBUILT_AND_INSTALLER_SPEC.md (Section 2, Plan A)",
+  "upstream:tools/build-support/prebuilt.py",
+  "upstream:image/system_disk.py & image/apfs-tools/scripts/apfs-add-volumes.py",
+  "ref:OPPO-Pad-Mini-macOS-Release/docs/BUILD_FROM_SOURCE.md",
+]
+safety_gates = [
+  "100% zero-Apple and zero-Lenovo/Qualcomm-firmware compliance gate on every prebuilt archive (incl. zero compiled-in aw882xx_acf register literals and zero host paths)",
+  "Preserve AW88461 anti-burnout attenuation >= 107, sticky fault soft-reset, and s2idle state=3 wake replay when loading aw882xx_acf.bin at runtime",
+  "Validate macOS-assembled disk.img and project.img with fsck_apfs -n, exact XNU volume UUID/group parity, and scripts/verify_release.py",
+  "Preserve Route 1 locked-BL green boot (AOSP testkey, rb=0/.073 match) and sda1..sda15 LUN0 protection redlines",
+]
+acceptance = [
+  "Runtime-ACF Aw88461 BOOT.BIN verified live on TB322FC (stereo speakers, WCD9395 mic, s2idle wake, 33/33 selfcheck PASS)",
+  "elden-pack-prebuilt.py passes automated compliance & integrity gates on z2 v0.15.0 outputs",
+  "elden-assemble-macos.py assembles fsck_apfs-clean, verify_release-passing BOOT.BIN and Stage 2B images natively on macOS with zero Linux/KVM/Docker",
+]
+
+[[tracks]]
+id = "on_device_installer_img"
+tier = "T2_mid"
+priority = "P1"
+status = "in_progress"
+risk = "high"
+scope = ["firmware", "linux", "build", "infra", "docs"]
+title = "Plan B: TB322FC On-Device Linux RAM Installer (installer.img, Locked-BL 9008 & Unlocked Fastboot)"
+summary = "LIVE HARDWARE B5 UI/HW VERIFIED + E2E INSTALL ENGINE COMPLETE (#119; pending destructive clean-tablet install soak): Single-payload zero-FW GKI v4 elden-installer.img (~67.7 MiB raw, ~28.3 MiB free in 96 MiB; Linux 7.4-rc6-elden-inst + embedded DTB/initramfs + 6 stripped .ko incl. apfs.ko/ath12k*/novatek-nvt36xxx-spi) cold-booted on locked-BL TB322FC in 16.48 s to 3K drm_msm + purpose-built FreeType 2 3040x1904 LVGL UI (1-tap 180-deg flip, async Wi-Fi, performance governor, user-approved on glass), PASS 14/14 RO stock FW extraction (adsp=60, sda_ro=1), Wi-Fi 7 scan, and clean 3.2 s macOS restore. Complete end-to-end on-device install engine (scripts/installer/elden_on_device_engine.py + verified public AOSP testkey closure) passes full synthetic 512 GB LUN0 GPT + live HTTP Plan A .tar.zst + RSA-4096 GKI v4 AVB (.096 rb=0 & .073 rb=1738713600) + 96 MiB readback + QEMU aarch64 smoke gates."
+references = [
+  "repo:docs/PREBUILT_AND_INSTALLER_SPEC.md (Section 3, Plan B)",
+  "upstream:tools/installer-build & tools/build-support/tablet.py",
+  "ref:elden-linux/README.md",
+  "repo:scripts/elden_gpt_carve.py & scripts/elden-sign-boot.py",
+]
+safety_gates = [
+  "Enforce <= 96 MiB (100,663,296 B) boot_a size ceiling with valid AVB v1.0 AOSP testkey signature and reference props/rollback_index preservation",
+  "Enforce sda1..sda15 (LBA 6..5,972,391) byte-exact identity check before any LUN0 GPT write and strictly read-only access to vendor_a/modem_a",
+  "Require battery >= 50% (or charger connected), pre-embedded PREBUILT-SHA256SUMS digest check, resumable ESP state.json, and full boot_a readback verification",
+]
+acceptance = [
+  "elden-installer.img passes qemu-user arm64 smoke checks and boots cleanly on TB322FC with working 3K touch UI, Wi-Fi, UFS, and read-only 10-file firmware extraction",
+  "End-to-end on-device install/update and stock Android recovery verified with zero regressions to locked-BL green boot",
+]
+
+# Completed milestones (compact archive; detailed history in config/experiments.jsonl)
+
+[[completed]]
+id = "display_vrr_nightshift"
+tier = "T1_near"
+priority = "P0"
+title = "8.8-Inch 3K 16:10 Retina Display, 60-165 Hz Adaptive VRR & Hardware Night Shift"
+summary = "DONE (64ad04b7 -> c07917cb #112): CSOT PP8807HB1-1 (1904x3040 DSC 1.2 dual-DSI C-PHY) native 3040x1904 16:10 Retina HiDPI, AW99706 12-bit I2C10 backlight, native macOS System Settings 60/90/120/144/165 Hz switching (40 CoreGraphics modes, 120 Hz mode index 0, get_block(0x41) s2idle retention verified at 144 Hz, 0 underruns), Smart VRR elden-refreshd (thermal hysteresis + unplugged adaptive cap), direct location-9 hardware DSPP0/DSPP1 Night Shift, ALS auto-brightness, and 4-way IMU auto-rotation (right-handed a-x+y-z)."
+
+[[completed]]
+id = "wireless_wifi6_bt6"
+tier = "T1_near"
+priority = "P0"
+title = "WCN7851 Wi-Fi 6 (WPA3 / Roaming / SMB) & WCN7861 Bluetooth 6 Bring-Up"
+summary = "DONE (e2c5c2a4 -> ce1871a4 #104): WCN7851 5 GHz WPA3 Wi-Fi 6 with Lenovo TB322FC bdwlan.elf (125,420 B, opd2415 stripped), PCIe0 MSI, WMI DTIM stick power-save fix (bc04a876, 0% PS ping loss), native 5 GHz roaming, Finder SMB sharing, and WCN7861 Bluetooth 6 (H4 active, BLE Connection Subrating disabled via 9663fb7c preventing BLE mouse disconnects) verified with 0 firmware crashes and 0 SMMU bank 81 faults."
+
+[[completed]]
+id = "video_iris_vpu35"
+tier = "T1_near"
+priority = "P1"
+title = "Iris VPU 3.5 Hardware Video Decode & Encode (VideoToolbox)"
+summary = "DONE (64ad04b7 -> 636d5575 #106): SM8750 Iris VPU 3.5 (TB322FC vpu35_4v.mbn pinned at carveout 0x9c300000/8 MiB) wired into macOS VideoToolbox (kern.sm8750_video_vt=2) with Open-GOP CRA->BLA seek & single-picture error recovery (32a9fa3d) for hardware 4K 10-bit HEVC zero-copy decode/encode."
+
+[[completed]]
+id = "usbc_xhci_dual_port"
+tier = "T1_near"
+priority = "P1"
+title = "Dual USB-C xHCI Host (Long-Edge + Short-Edge GPIO29 Mux) & DBG1/DBG3 Fallback"
+summary = "DONE (64ad04b7 -> c30a4683 #113): External NXP PTN3222 (@0x4f) + dynamic TLMM GPIO 29 HS mux on usb@a600000 supports USB-C xHCI host on BOTH long-edge (connector 1) and short-edge (connector 2, 3-mode auto/long/short via EldenStatus/sysctl, auto-coexisting with long-edge PD charging via UCSI partnerFlags discrimination), auto-reverts to ERHAIDBG1/ERHAIDBG3/en1 CDC-NCM PC debugging, and includes +4 on-demand Apple USB Ethernet/DriverKit/BPF/Billboard KC kexts (102 kept, +65.5 KB) + docs/USB_HOST_DEBUG_SPEC.md; USB 3.0 SuperSpeed cleanly deferred to v0.16.0 rebase."
+
+[[completed]]
+id = "thermal_85c_dual_ntc"
+tier = "T1_near"
+priority = "P0"
+title = "8.8-Inch 85C Thermal Envelope, Dual USB-C NTC Telemetry & s2idle State 3 Sleep"
+summary = "DONE (bc475ec5 -> 4f666844 #101): Calibrated 8.8-inch Sm8750Thermal 85C passive ceiling with dual USB-C connector NTC channels (usb1=0x747 Gen4, usb2=0x147 Gen3), PMK8550 RTC (sdam_offset=0xb0), s2idle state=3 CXSD/DDR collapse (~3% drain over 7h49m overnight, 87% deep-sleep residency, 15.96 s cold boot via iSCPreboot), and Wave 7C thermal pressure debounce (0 idle 0<->5 flapping, immediate 0 ms 85C HW throttle intact, Thermal safety PASS)."
+
+[[completed]]
+id = "toolkit_release_ci"
+tier = "T1_near"
+priority = "P2"
+title = "Zero-Proprietary-Firmware Toolkit Release, Subsystem Patch Split & macOS CI"
+summary = "DONE (75dc877 -> 062b5775): Split monolithic elden patch into 8 subsystem-ordered pure-text patches (133 files, 100% byte-identical parity check), added GitHub Actions macos-latest arm64 build+test CI job for all companion Swift/C tools, and published first zero-proprietary-firmware GitHub Release v0.14.1-elden-toolkit2 (5 arm64 tools + pre-flight diagnostic suite + SHA256SUMS)."
+
+[[completed]]
+id = "pd_pps_battery_limit"
+tier = "T1_near"
+priority = "P1"
+title = "USB-C PD/PPS Fast-Charge Survey + 80% Charge Limit & Bypass Power"
+summary = "DONE (87c269a3 -> 4f666844 #100/#101): Verified full-SOC bypass, dual-port stock 68W PD/PPS direct-charge (~50W net, ErhaiPump banned), EldenChargeLimit.h (0x31 prop=10 {0, 13000000} uA + forced restore), RO firmware protection observer (0x30 24..26 + 0x60 28..30), Option 2A explicit one-shot 0x31 prop=24=0 clear (0 boot auto-writes, 0x61 refused), Wave 7A/7B UCSI+AdapterDetails dedup (60->0 UCSI dmesg spam, 7-8->0 poweradapter/30s), and Wave 7D EldenStatus idle-wakeup fix (0.9-1.8%->0.5% CPU, 0 idlew/10s) + 解除限充 UI (+2.33 A / +9.87 W past 80%->100%, persisted across reboot + s2idle state=3)."
+
+[[completed]]
+id = "touch_lockscreen"
+tier = "T1_near"
+priority = "P2"
+title = "Liquid Glass Touch Lockscreen (PIN & 3x3 Gesture Pattern)"
+summary = "DONE (969fa513): EldenUnlock suite + Plan A power-key pre-lock defer/ack (0 ms desktop flash across s2idle state=3) + full-screen Liquid Glass blur transition verified on hardware, with personal PIN-only vault bound to permanent per-device IOPlatformUUID."
+
+[[completed]]
+id = "low_power_mode_sync"
+tier = "T1_near"
+priority = "P2"
+title = "macOS Low Power Mode Throttling & EldenStatus Integration"
+summary = "DONE (e2c5c2a4 / 969fa513): Verified native macOS Low Power Mode A/B on hardware — Sm8750Thermal low-power-mode=Yes caps CPU0=2.40 GHz / CPU1=2.25 GHz under 8-thread load, elden-refreshd auto-locks 60 Hz, and disabling restores 3.53/4.32 GHz immediately."
+
+[[completed]]
+id = "touch_wake_reload_speedup"
+tier = "T1_near"
+priority = "P2"
+title = "ErhaiTouch Deep-Sleep Cold-Wake SPI Firmware Reload Speedup"
+summary = "DONE (969fa513): Cut Novatek NT36536 cold-wake SPI firmware reload from ~2.16 s to 357 ms (6.05x faster, -83.5%) via dynamic pollTrimReady(), BulkTxSpiOps fast pure-TX with hardware dual-partition CRC-32 automatic safe fallback, and skipping idle pen mailbox handshake."
+
+[[completed]]
+id = "upstream_v0141_rebase"
+tier = "T1_near"
+priority = "P2"
+title = "Upstream onepluspad-2pro-macos v0.14.1+ Patch Baseline Alignment"
+summary = "DONE (e2c5c2a4 -> 969fa513): Isolated z2 v0.14.1 build tree established, all 18 elden drivers compiled cleanly with ERHAI_BOARD=elden + ELDEN_SAFETY_GUARD_V2, 0-fuzz patch verified on upstream f28ed30, and live 20/20 selfcheck promoted to KNOWN_GOOD."
+
+[[completed]]
+id = "aw88461_speakers_dmic"
+tier = "T2_mid"
+priority = "P1"
+title = "Native Dual AW88461 Speaker Amplifier & Built-In Dual-Mic Audio Driver"
+summary = "DONE (0c02127e): Dual AW88461 stereo speakers (@0x34/@0x37 SE9 I2C + Secondary MI2S SD1 + Lenovo ACF + atten=110 floor>=107) AND WCD9395 built-in dual analog mics (AMIC1/ADC1/BIAS1/DEC0 + AMIC4/ADC3/BIAS4/DEC1 over SoundWire swr2/swr1 + TX_CODEC_DMA_TX_3, 2000 mV micbias, BOB1 + L15B 1.8V, GPIO-101 reset recovery) verified on hardware across 7/7 open/close cycles with zero Aw88261.o and zero dropped frames."
+
+[[completed]]
+id = "active_stylus_ap501u"
+tier = "T2_mid"
+priority = "P2"
+title = "Lenovo Active Stylus (NVTCapacitivePen / AP501U) Pressure & Tilt Support"
+summary = "DONE & verified live on glass (c7af8daa): clean-room EldenPen.h (19040x30400 sensor, 0..4095 pressure, signed +/-60 deg tilt, 80B SPI read, range-validated without unverified 14B checksum trap, zero ColorOS 0x7f writes, ErhaiPenCharger banned) + ASan/UBSan host tests + verify_release.py gate; live physical Lenovo AP501U drawing test verified EldenPenFrames=1600, EldenPenReleases=7, EldenPenRangeDrops=0, EldenPenIdFrames=1, EldenPenLastBattery=45%, TouchSpiReadMeanUs=1008 us with zero Bluetooth pairing required."
+
+[[completed]]
+id = "rear_torch_pm8550"
+tier = "T2_mid"
+priority = "P2"
+title = "Rear PM8550 2-Channel Flash/Torch Driver & Zero-Sudo EldenStatus Control"
+summary = "DONE (4817cbc5 -> 062b5775): Configured TB322FC rear_flash (led-sources=<1 4> -> PM8550 ch0+ch3 mask 0x09, hard cap 500 mA / 250 mA per channel, SPMI base 0xee00) in FlashHw.h/Sm8750Torch.cpp with kIOClientPrivilegeLocalUser and integrated 4-level zero-sudo torch switching directly into EldenStatus.app."
+
+[[completed]]
+id = "dp_alt_mode_external_display"
+tier = "T2_mid"
+priority = "P2"
+title = "USB-C DisplayPort Alt-Mode External Monitor Driver (Clean-Room Bring-Up)"
+summary = "DONE video + Gate A DP audio (047d1bf5 -> fb4a3b36 #111): Complete DP-0..DP-4 clean-room bring-up on long-edge USB-C (FSA4480 @0x43 SBU, QMP DP PLL + HBR2x2 TPS3, disjoint DPU CTL1+LM4+DMA0+INTF0 100% zero-copy UBWC 5.0 flip, direct-child external NativeGopDisplay, boot plug-and-play elden-dp-mode=6, physical hotplug, HDMI 1.4 <=297 MHz filter, DisplayFollow, Sm8750Policy docked sleep guard) + Wave 15 in-kernel IOAudio2Device external display audio (sm8750-audio-dp, CTA-861 EDID audio, isolated ADSP 0x4002/0x4011 + AR_MOD_DP_SINK 0x07001069, kern.elden_dp_audio kill-switch, AW88461-only/WCD9395 coexistence): Gate A unplugged zero-regression PASS (33/33); Gate B plugged playback pending audio-capable DP/HDMI monitor."
+
+[[completed]]
+id = "dpu_zero_copy_flip"
+tier = "T3_long"
+priority = "P2"
+title = "DPU Hardware Zero-Copy Flip & Native Scanout"
+summary = "DONE & verified full-screen on TB322FC (7cfb891c -> 174b7796, profile gpu_touch_wifi_usb_s4b6b_dpuflip): extended DpuCursor.h/DpuFlip.h for TB322FC 2-LM source-split pair (singlePair=true via LM1.OP_MODE bit 31: single DMA4 staged on BOTH LM0+LM1 with pair-global outX in [0,1904), Issue #5 superseded cursor-only swap retirement & ShowDirty op, and Issue #6 2-LM VIG0+VIG1 QSEED4 hardware scaling across all 5 HiDPI scales 150%-250% & 60-165 Hz with 0 underruns / 0 copied, ASan/UBSan tested), generated portrait 1904x3040 DisplayProductID-8750 via ELDEN_HIDPI_PORTRAIT=1, and aligned Sm8750Sensors via right-handed sm8750-sensors-axes=a-x+y-z; instant fallback to copy=2 + rotate=90 retained."
+
+[[completed]]
+id = "gpu_native_metal_perf"
+tier = "T3_long"
+priority = "P3"
+title = "GPU Shader Cache, Parallel Compilation, AMP Scheduling & NativeMetal Tracking"
+summary = "DONE (d2e53f90 -> 636d5575 #106): Verified Adreno 830 TurnipMetal stack (1.88 TFLOPS FP32, 6 MiB LLCC/IFPC, wire-workers=4), published NativeAdrenoGpu under AppleARMIODevice with device_type='sgx' (d98fc4b7, Unreal Engine Metal discovery), and preserved Lenovo gen80000_zap.mbn CA1 pin and 85C thermal cap."
+
+[[completed]]
+id = "camera_front_gc08a8"
+tier = "T3_long"
+priority = "P3"
+title = "Front GC08A8 (8 MP) & Rear S5KJNS (50 MP) Camera Bring-Up"
+summary = "DONE & verified on hardware (2241dacd -> 64d1164e #99, 32/32 live selfcheck PASS): BOTH Front GC08A8 (8 MP) AND Rear S5KJNS (12.5 MP 4-in-1) stream at 30 fps via unified Sm8750Camera ABI v2 + Rear GT9764 VCM autofocus (CCI0 m0 @0x0c, WL2868C LDO7/LDO5 under ErhaiBacklight::hwLock, AN971 100 ms, NEON Tenengrad CDAF) + runtime per-unit EEPROM LSC/AWB/AF calibration (ErhaiCameraEepromCal.h: Rear corner/center +39.3%, Front +46.7%) + Phase 2C userland NEON Chromatix color pipeline (ErhaiCameraChromatix.h: 10-pt EEPROM-warped locus, 16x12 multi-zone AWB, 5-CCT CCM rowSum==256, 257-knot ISO-adaptive 4096 tone LUT; Rear 5698K/Front 5269K, pneg6_mag<=0.0003%, ZeroLeak=Yes 0x80, AW99706 err=0, Wi-Fi 0 faults)."
+
+[[completed]]
+id = "haptics_aw86937"
+tier = "T3_long"
+priority = "P3"
+title = "Dual AW86937 Linear Haptics Driver"
+summary = "DONE (ff41aa5e / c7af8daa): Clean-room EldenHaptics.h inside ErhaiButtons drives both AW86937 linear actuators (@0x5A/@0x5B over TLMM GPIO 56/57, Chip ID 0x9370/0x9370, 7.0V boost cap, kMaxGain=0x60, 3 single-shot 170 Hz Hanning SRAM waveforms, s2idle standby/re-init) + ASan/UBSan host tests + verify_release.py gate + zero-sudo elden-haptic CLI (4 live pulses verified, errors=0)."
+
+[[completed]]
+id = "perf_refreshd_wakeups"
+tier = "T1_near"
+priority = "P1"
+title = "P1: elden-refreshd Wakeup & APFS Write-Amplification Elimination"
+summary = "Eliminate 10 Hz uncached IOKit service lookups and 1.5 s unconditional atomic APFS state rewrites (~2,400 writes/hr) in elden-refreshd.swift via cached io_service_t handles, event-gated RefreshStateKey writes, and display/idle-adaptive poll intervals while keeping <=100 ms touch ramp-up."
+
+[[completed]]
+id = "perf_gpu_llcc_ifpc"
+tier = "T1_near"
+priority = "P1"
+title = "P2: Adreno 830 6 MiB LLCC (SCID 9/11), IFPC & Boot Self-Test A/B"
+summary = "Single-variable A/B activation of Adreno 830 6 MiB system cache (sm8750-gpu-llcc=1: SCID 9 LLCC_GPU 5632 KiB + SCID 11 LLCC_GPUHTW 512 KiB, currently off by default), GPU IFPC (sm8750-gpu-ifpc=1), and production removal of boot-time sm8750-gpu-cohtest=1."
+
+[[completed]]
+id = "perf_boot_readiness"
+tier = "T1_near"
+priority = "P2"
+title = "P3: Cold-Boot & Post-Desktop Readiness Delay Reduction"
+summary = "Profile boot-to-ready timeline and replace or tighten fixed sm8750-dpu-delay=10 and sm8750-power-delay=20 blind waits toward faster event-gated DPU zero-copy/VRR and ADSP/battery readiness."
+
+[[completed]]
+id = "perf_touch_geni_spi"
+tier = "T2_mid"
+priority = "P2"
+title = "P6: NT36536 / AP501U Hardware QUPv3 GENI SE4 SPI Migration"
+summary = "DONE (73b76233 -> 7a12fa1c #97/#102/#103): Migrated NT36536 touch & AP501U stylus SPI4 to SM8750 hardware QUPv3_1 GENI SE4 SE-DMA over isolated dynamic Stage-1 ARM SMMUv2 CB (slot=127, bank=3, asid=3, Sm8750AppsSmmuGuard, zero CB0 reuse, zero S2CR write on detach avoiding TB322FC 0x0300006e panic) with 100% automatic 2-tier step-down (9.6 MHz -> GPIO bit-bang + CRC-32 fallback), 15 KiB SE-DMA burst FW reload, XDATA page caching (99.4%), AP501U clean-room 200 ms palm rejection, and elden-touch-dma-hz=16000000 (DFS l=1: 32 MHz / 2 = 16.0 MHz). Cut TouchSpiReadMeanUs 1058->219->127->101 us (-90.5%, 10.48x vs bit-bang), MaxUs 1751->139 us, and cold-wake FW reload 408->251->206->131-134 ms (-67.9%), verified across 3/3 consecutive s2idle state=3 CXSD+DDR cold wakes (0 step-downs, 0 fails, badcsum=0)."
+
+[[completed]]
+id = "perf_camera_isp_simd"
+tier = "T2_mid"
+priority = "P2"
+title = "P7: Dual-Camera ISP Acceleration (ARM NEON SIMD / Metal Compute)"
+summary = "Accelerate ErhaiCameraIsp.h scalar RAW10 unpack, bilinear demosaic, highlight-clip recovery, CCM/LUT, and BT.709 RGB->NV12 loops via ARM NEON SIMD and/or Adreno 830 Metal Compute for low-heat 30 fps front 8 MP / rear 12.5 MP video streaming."
+
+[[completed]]
+id = "perf_thermal_sustained"
+tier = "T3_long"
+priority = "P2"
+title = "P8: Dual-Stage Thermal Curve, Sustained GPU/CPU Profiling & Turnip/HWSCHED"
+summary = "DONE (51f9835b #108): Profiled Adreno 830 TurnipMetal (1.88 TFLOPS, cooling=0 -> pure ir3 limit) and resolved 8.8-inch CPU idle DVFS churn & sustained thermal sawtooth while keeping Pitfall #13 85C ErhaiThermalBoard.h ceiling 100% untouched: Smart VRR userspace (EldenStatus/elden-refreshd), idle DVFS OPP churn cut 1,201.1 -> 617.7/s (-48.6%, c0 -85.0%; OFF=175.3/s), and P8 150 s 6-thread soak cut cpu1 sawtooth 14.4 C (80.2-94.6 C) -> 5.4 C (81.8-87.2 C, -62.5%) locked in states 4/5 with runtime kern.erhai_cpu.* kill-switches."
+
+[[completed]]
+id = "upstream_v0150_turnipmetal_rebase"
+tier = "T1_near"
+priority = "P0"
+title = "Upstream v0.15.0 (TurnipMetal) Rebase & TB322FC Verification"
+summary = "DONE (d05d2671 #88 -> KNOWN_GOOD): Rebased all 138 elden patched files onto upstream v0.15.0 (c5dee36, 0-fuzz patches/v0.15.0-elden/) in isolated prebuilt-backed z2 tree: TurnipMetal (45.08 ms cold open -90.6%, 21.9 us submit -88.7%, 1,879.9 GFLOPS FP32 FMA +75.1%, 137.9 MB BOOT.BIN -30 MB), 100% DpuUbwc compressed flips (5,046/5,046, 0 underruns), WifiIrq PCIe0 MSI (57,331 IRQs, 0 lost, 1.361 ms min RTT), dual cameras GC08A8+S5KJNS PASS, physical s2idle state=3 wake/unlock PASS (7.68 ms GPU resume, 3.13 W idle), and Pitfalls #46-#48 encoded."

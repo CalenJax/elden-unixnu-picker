@@ -1,0 +1,490 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+diff --git a/drivers/common/include/Sm8750DspMemory.h b/drivers/common/include/Sm8750DspMemory.h
+--- a/drivers/common/include/Sm8750DspMemory.h
++++ b/drivers/common/include/Sm8750DspMemory.h
+@@ -1,25 +1,12 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+-/* Low DRAM the audio DSP can address, split once, here (docs/drivers/sensors.md §5, "DSP-addressable memory"). The DSP takes 32-bit
+- * addresses (the context bank in bits 32 and up), and every page XNU owns lies above 4 GiB (0x8c0000000 and up), so the buffers the
+- * DSP reads and writes through a bypassed SMMU stream must be physical memory below 4 GiB that nobody else uses. Facts:
+- *   - cdsp@9d200000, 25 MiB, no-map, in the live DT's reserved-memory (docs/hyp-evidence/memory-map-running-dt.txt);
+- *   - its only user is the compute DSP's loader, remoteproc@32300000 (qcom,sm8750-cdsp-pas), which is status = "disabled" on piano:
+- *     Ubuntu never started the CDSP, natively nothing does, and nothing in this repository maps the range;
+- *   - the board UEFI keeps it inside PIL_Reserved (MemoryMapLib.c in firmware/erhai/uefi-erhai.patch), so neither UEFI nor DarwinBoot
+- *     allocates there; its neighbour cvp@9cb00000 (the same kind of carveout) is the native console mailbox, written from XNU.
+- * Whether the DSP's accesses through the bypassed stream reach it is shown by the first attach (sensors.md §8, S2).
+- * One owner: this header. A driver uses only its own slice and changes the split only here. */
+ #ifndef SM8750_DSP_MEMORY_H
+ #define SM8750_DSP_MEMORY_H
++/* Physical carveout. Exclusive to CDSP, including zero-fill. Audio uses PcmDma.cpp. */
++#define SM8750_DSP_MEMORY_BASE 0x9d200000ull
++#define SM8750_DSP_MEMORY_BYTES 0x1900000ull
++#define SM8750_DSP_MEMORY_CDSP_EXCLUSIVE 1
+
+-#define SM8750_DSP_MEMORY_BASE 0x9d200000ull      /* the CDSP carveout */
+-#define SM8750_DSP_MEMORY_BYTES 0x1900000ull      /* 25 MiB */
+-
+-#define SM8750_DSP_MEMORY_SENSORS 0x9d200000ull   /* Sm8750Sensors: the FastRPC arena (SSR_ARENA_BYTES), the sm8750-sensors-rpc-pa default */
+-#define SM8750_DSP_MEMORY_SENSORS_BYTES 0x800000ull
+-#define SM8750_DSP_MEMORY_AUDIO 0x9da00000ull     /* the audio slice */
+-#define SM8750_DSP_MEMORY_AUDIO_BYTES 0x1000000ull
+-#define SM8750_DSP_MEMORY_SPARE 0x9ea00000ull     /* unassigned */
+-#define SM8750_DSP_MEMORY_SPARE_BYTES 0x100000ull
+-
++/* ADSP sensor context only. Never pass this IOVA to a physical mapping API. */
++#define SM8750_SENSOR_IOVA 0x60000000u
++#define SM8750_SENSOR_IOVA_BYTES 0x800000u
+ #endif
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsArena.h b/drivers/soc/sensors/Sm8750Sensors/SensorsArena.h
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsArena.h
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsArena.h
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* Copyright (c) 2026, UniXNU-piano contributors. All rights reserved. */
+-/* The only accesses to the file service's arena (SensorsRpc.h): the memory the DSP reads and writes, below 4 GiB, mapped uncached.
+- * On the tablet that mapping takes an alignment fault for an unaligned access, as device memory does (s1b, 2026-11-14: the DSP's
++/* The only accesses to the file service's arena (SensorsRpc.h): coherent on elden, with a 32-bit IOVA.
++ * On the original uncached mapping, the DSP arena took an alignment fault for an unaligned access, as device memory does (s1b, 2026-11-14: the DSP's
+  * first call, remotectl open "apps_std", has its out-buffer lengths at blob offset 0x21; clang had merged a byte-wise get32 into one
+  * ldr w10, [x8, x11] there; esr 0x96000021). Whether the mapping or the hypervisor's stage 2 makes it so is not known; these accesses
+  * are safe either way: every one is a single byte or a naturally aligned 4- or 8-byte word, through volatile pointers, so the compiler
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsFaultObserve.h b/drivers/soc/sensors/Sm8750Sensors/SensorsFaultObserve.h
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsFaultObserve.h
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsFaultObserve.h
+@@ -6,11 +6,12 @@
+ namespace sensorsobserve {
+ template <class Read> void faults(sm8750observe::Text &t, Read rd, uint64_t bytes, const uint16_t (&sids)[4]) {
+     const uint32_t idr0=rd(0x20),idr1=rd(0x24),idr2=rd(0x28);
+-    const unsigned groups=idr0&255,banks=idr1&255,pages=1u<<(((idr1>>28)&7)+1);
+-    t.add("smmu idr0=%#x idr1=%#x idr2=%#x groups=%u banks=%u pages=%u\n",idr0,idr1,idr2,groups,banks,pages);
+-    if((idr1>>31)||!groups||groups>128||!banks||banks>128||pages>128||uint64_t(pages+banks)*4096>bytes) {
++    const unsigned rawGroups=idr0&255,groups=rawGroups>128?128:rawGroups,banks=idr1&255,pages=1u<<(((idr1>>28)&7)+1);
++    t.add("smmu idr0=%#x idr1=%#x idr2=%#x groups=%u banks=%u pages=%u\n",idr0,idr1,idr2,rawGroups,banks,pages);
++    if((idr1>>31)||!groups||!banks||banks>128||pages>128||uint64_t(pages+banks)*4096>bytes) {
+         t.add("status=unsupported-geometry no_decode=1\n");return;
+     }
++    if (rawGroups != groups) t.add("architectural_groups=%u\n",groups);
+     t.add("global gfsr=%#x gfsynr0=%#x gfsynr1=%#x gfsynr2=%#x\n",rd(0x48),rd(0x50),rd(0x54),rd(0x58));
+     for(unsigned sid:sids) {
+         unsigned matches=0;
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.c b/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.c
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.c
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.c
+@@ -5,8 +5,7 @@
+
+ const PsRange ps_reserved[] = {
+     PS_RESERVED_RANGES,
+-    {SM8750_DSP_MEMORY_AUDIO, SM8750_DSP_MEMORY_AUDIO_BYTES, "audio slice"},
+-    {SM8750_DSP_MEMORY_SPARE, SM8750_DSP_MEMORY_SPARE_BYTES, "spare slice"},
++    {SM8750_DSP_MEMORY_BASE, SM8750_DSP_MEMORY_BYTES, "cdsp"},
+ };
+ const unsigned ps_reserved_count = sizeof ps_reserved / sizeof ps_reserved[0];
+
+@@ -18,8 +17,7 @@
+     else if (pa + bytes > 0x100000000ull || pa + bytes < pa) reason = "not below 4 GiB (the DSP takes 32-bit addresses)";
+     for (unsigned i = 0; !reason && i < ps_reserved_count; ++i)
+         if (pa < ps_reserved[i].base + ps_reserved[i].bytes && ps_reserved[i].base < pa + bytes) reason = ps_reserved[i].owner;
+-    if (!reason && (pa < PS_ARENA_DEFAULT || pa + bytes > PS_ARENA_DEFAULT + SM8750_DSP_MEMORY_SENSORS_BYTES))
+-        reason = "outside sensor allocation";
++    if (!reason) reason = "physical sensor arena disabled";
+     if (why) *why = reason;
+     return reason ? -1 : 0;
+ }
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.h b/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.h
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.h
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsPolicy.h
+@@ -24,19 +24,19 @@
+ #define PS_TYPE_PROXIMITY "proximity"
+ #define PS_TYPE_REGISTRY "registry"
+
+-/* The disabled CDSP carveout is shared with audio. */
++/* The entire physical CDSP carveout is reserved. */
+ #include <Sm8750DspMemory.h>
+ #if PS_CDSP_BASE != SM8750_DSP_MEMORY_BASE || PS_CDSP_BYTES != SM8750_DSP_MEMORY_BYTES
+-#error "DSP slice layout must match the board carveout"
++#error "CDSP reservation must match the board carveout"
+ #endif
+-#define PS_ARENA_DEFAULT SM8750_DSP_MEMORY_SENSORS
++#define PS_ARENA_DEFAULT SM8750_SENSOR_IOVA
+ typedef struct {
+     uint64_t base, bytes;
+     const char *owner;
+ } PsRange;
+ extern const PsRange ps_reserved[];
+ extern const unsigned ps_reserved_count;
+-/* 0 when [pa, pa + bytes) may be the arena; else -1 and *why. */
++/* Reject any legacy physical arena request, retaining diagnostics for collisions. */
+ int ps_arena_check(uint64_t pa, uint64_t bytes, const char **why);
+
+ /* ---- accelerometer -> panel edge -> display rotation ---- */
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.c b/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.c
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.c
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.c
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
+ /* The FastRPC reverse file service of the sensor PD: see SensorsRpc.h. Single threaded (the service's own thread), except the two
+- * entry points the DSP thread calls, which only record. The arena is uncached memory the DSP reads and writes: every access goes through
++ * entry points the DSP thread calls, which only record. The arena is shared memory the DSP reads and writes: every access goes through
+  * the byte helpers below, nothing assumes alignment. Sm8750Sensors (UPSTREAM): on the tablet an unaligned access to the arena faults
+  * (s1b, 2026-11-14), and the compiler merges byte helpers into wide loads; so the arena is touched only through SensorsArena.h, and a
+  * DSP call is copied into normal memory (SsrConfig.shadow), served there and its answer copied back before the next next2. The byte
+@@ -966,7 +966,7 @@
+     if (!c->cfg.shadow) return stop(c, SsrStSmmu, SSR_ENOMEMORY, "no normal memory for the DSP's calls (SsrConfig.shadow)");
+     if (!c->prepared) {
+         const int error = c->ops->prepare ? c->ops->prepare(CTX) : 0;
+-        if (error) return stop(c, SsrStSmmu, error, "the sensors PD's stream stays out of pass-through");
++        if (error) return stop(c, SsrStSmmu, error, "sensor DMA window unavailable");
+         c->prepared = 1;
+         c->status.stage = SsrStSmmu;
+     }
+@@ -989,7 +989,7 @@
+         c->attached_ms = now(c);
+         if (ordinary(c)) {
+             begin(c, &t, "attached to the sensors PD");
+-            snt_kx(&t, "pa", c->cfg.arena_pa);
++            snt_kx(&t, "iova", c->cfg.arena_pa);
+             snt_kd(&t, "bank", c->cfg.bank);
+             snt_kd(&t, "ms", (int64_t)(at - c->started_ms));
+             snt_ks(&t, "frame", ssr_frame_name(c->frame));
+diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.h b/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.h
+--- a/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.h
++++ b/drivers/soc/sensors/Sm8750Sensors/SensorsRpc.h
+@@ -12,9 +12,8 @@
+  *   s32 pid, s32 tid, u64 ctx, u32 handle, u32 sc, u64 addr, u64 size
+  * answered by { u64 ctx, s32 retval } (longer forms exist; the first twelve bytes are the same). ctx: our number << 8 | the PD (2: the
+  * sensors PD). sc: attr << 29 | method << 24 | in buffers << 16 | out buffers << 8 | in handles << 4 | out handles. addr: the buffer of the
+- * invoke's metadata: the context bank in bits 39:32 (compute-cb@2 of the 13T's devicetree: reg 4, pd-type 3 for the sensors PD, stream
+- * ids 0x1004/0x1044 in the apps SMMU) over the DMA address, which is the physical address here: those streams are in pass-through
+- * (the same planner as UFS, touch and speaker) and the DSP takes 32-bit addresses, so the arena lies below 4 GiB, outside XNU's memory.
++ * invoke's metadata: the context bank in bits 39:32 (TB322FC compute-cb@1, reg 3, streams
++ * 0x1003/0x1083 and 0x1043/0x1063 in the apps SMMU) over the 32-bit DMA address, translated by the sensor stage-1 domain on elden.
+  * The metadata, for n = in + out buffers (each array packed):
+  *   n { u64 pv, u64 len }, n { u32 num, u32 pgidx }, n { u64 addr, u64 size }, 16 u64 fds, 64 u32 crcs
+  * a buffer's pages are { addr & ~0xfff, whole 4 KiB pages }, the low twelve bits of pv its offset in the first one.
+@@ -113,7 +112,7 @@
+     void (*trace)(void *context, const char *line);
+     /* What was written to the arena is visible to the DSP (a barrier). */
+     void (*publish)(void *context);
+-    /* Once, before the first attach: the sensors PD's streams in pass-through. 0, or the error that stops the service. Late on purpose: the
++    /* Once, before the first attach: install the sensor DMA window. 0, or the error that stops the service. Late on purpose: the
+      * SMMU planner has no lock, and by then the boot's other users (UFS, touch) have long finished theirs. */
+     int (*prepare)(void *context);
+     /* The pack file: its size (SsrPack*). */
+@@ -131,8 +130,8 @@
+ } SsrOps;
+
+ typedef struct {
+-    uint8_t *arena;                    /* mapped uncached: everything the DSP sees */
+-    uint64_t arena_pa;                 /* physical, below 4 GiB */
++    uint8_t *arena;                    /* DMA coherent: everything the DSP sees */
++    uint64_t arena_pa;                 /* device IOVA, below 4 GiB */
+     uint32_t arena_size;
+     uint8_t *bounce;                   /* SSR_BOUNCE bytes of normal memory */
+     uint32_t process;                  /* our process id on the DSP */
+diff --git a/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp b/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp
+--- a/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp
++++ b/drivers/soc/sensors/Sm8750Sensors/Sm8750Sensors.cpp
+@@ -7,7 +7,7 @@
+ //                    channel registered (Sm8750Power answers the DSP's open, the state Linux keeps from boot; nothing is sent on it);
+ //                    a QRTR port following service 400 (no traffic); the sensor pack read from the ESP and checked; the apps SMMU's
+ //                    entries of the sensors PD's streams planned (loads only); the arena address checked, not mapped.
+-//   sm8750-sensors=2  + the FastRPC reverse file service (SensorsRpc.c): the arena mapped, the streams through a bypass bank, attach to
++//   sm8750-sensors=2  + the FastRPC reverse file service (SensorsRpc.c): the arena mapped, the streams through a dedicated stage-1 bank, attach to
+ //                    the sensors PD, the listener, every DSP file call answered from the pack in memory, writes declined; the guard's
+ //                    tokens before the attach, its decline while it waits; between the attach and the listening a
+ //                    deadline and, at any stop, the session released first (sensors.md §7 rule 7: the PD is never left waiting).
+@@ -17,8 +17,7 @@
+ //                    IOHIDEventService clients, the display on, the lid open; the accelerometer: sm8750-rotated, the display on, the
+ //                    cover detached); sm8750-sensors-lux, -edge, -seq published; joins the power tree: a system sleep
+ //                    disables both first (a port closed if the hub does not answer in time).
+-// Other arguments: sm8750-sensors-delay=S, -settle=S (0; optional diagnostic delay), -rpc-pa=ADDR (the arena; default the sensors' slice of the CDSP carveout,
+-// Sm8750DspMemory.h; 0: no file service), -bank=N (3),
++// Other arguments: sm8750-sensors-delay=S, -settle=S (0; optional diagnostic delay), -rpc-pa=0 disables the service. Physical overrides are rejected.
+ // -smmu=0 (leave the SMMU alone), -nopack=1 (level 2 without a pack: every open fails, the paths are logged), -channel=0 (level 1
+ // does not register the channel), -log=0..2 (1), -rpc-frame=N (1: the file service's framing, SensorsRpc.h's SSR_FRAME_* bits: 1 Linux's
+ // metadata page with every invoke, 2 Linux's ctx numbering, 4 a thread id of its own; 0 PaganiSensors' framing, the 2026-11-14 control),
+@@ -69,11 +68,11 @@
+ // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
+ extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
+ extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
+-extern unsigned long gPhysBase, gPhysSize;
+ // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
+ volatile int32_t sm8750_sensors_stage = 0;
+ }
+-#include "Sm8750SmmuStream.h"
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include "SensorWindow.h"
+ #include <Sm8750SmmuLock.h>
+
+ class Sm8750AlsService : public IOHIDEventService {
+@@ -117,7 +116,7 @@
+ // ------------------------------------------------------------------------------------------------------------ arguments, time
+ struct Args {
+   uint32_t level, delay, settle, bank, smmu, nopack, channel, log;
+-  uint64_t rpcPa;
++  uint64_t rpcIova;
+   uint32_t rpcFrame, rpcLadder, rpcDeadline;   // the file service's framing, its ladder, the attach -> listening deadline (s)
+   // level 4 (sensors.md §5c), and the consumers' own arguments it follows
+   uint32_t als, rotate, accelHz, accelBatch, accelCover, conditionTrace;
+@@ -150,8 +149,14 @@
+   gArgs.log = bootArg("sm8750-sensors-log", 1);
+   if (gArgs.log > 2) gArgs.log = 2;
+   uint64_t pa = 0;
+-  if (!PE_parse_boot_argn("sm8750-sensors-rpc-pa", &pa, sizeof pa)) pa = PS_ARENA_DEFAULT;   // 0 given: no arena
+-  gArgs.rpcPa = pa;
++  if (!PE_parse_boot_argn("sm8750-sensors-rpc-pa", &pa, sizeof pa)) pa = PS_ARENA_DEFAULT;
++  else if (pa) {
++    const char *reason = nullptr;
++    ps_arena_check(pa, SSR_ARENA_BYTES, &reason);
++    IOLog("Sm8750Sensors: physical arena refused (%s)\n", reason);
++    pa = 0;
++  }
++  gArgs.rpcIova = pa;
+   gArgs.rpcFrame = bootArg("sm8750-sensors-rpc-frame", SSR_FRAME_DEFAULT) & 7u;
+   gArgs.rpcLadder = bootArg("sm8750-sensors-rpc-ladder", 1) ? 1 : 0;
+   gArgs.rpcDeadline = bootArg("sm8750-sensors-rpc-deadline", SSR_DEADLINE_MS / 1000);
+@@ -320,46 +325,40 @@
+
+ char gSmmuText[200] = "not read";
+
+-// Level 1: the plan only (every access a load).
++// Level 1 reads only. Level 2 binds the four coherent SIDs to one isolated bank.
++static_assert(SSR_ARENA_BYTES == SM8750_SENSOR_IOVA_BYTES);
++static_assert(PS_CONTEXT_BANK == 3 && PS_STREAM_A == 0x1003 && PS_STREAM_A_MASK == 0x80 &&
++              PS_STREAM_B == 0x1043 && PS_STREAM_B_MASK == 0x20);
++IOBufferMemoryDescriptor *gBacking, *gTables;
++uint64_t gRoot;
++uint32_t gMappedBank; // published by the RPC thread after all readbacks
++
+ void surveySmmu()
+ {
++  if (gArgs.level >= 2) return;
+   if (!mapSmmu()) {strlcpy(gSmmuText, "cannot map the apps SMMU", sizeof gSmmuText); return;}
+   uint16_t sids[4];
+-  streamsOf(gArgs.bank, sids);
+-  size_t n = 0;
+-  gSmmuText[0] = 0;
+-  for (unsigned i = 0; i < 4 && n < sizeof gSmmuText - 1; ++i) {
+-    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
+-    note("SMMU stream %#x: %s slot %u (smr %08x s2cr %08x) bank %u%s%s%s", sids[i], p.reuse ? "existing entry" : "free", p.slot,
+-         p.smr, p.s2cr, p.bank, p.keep ? ", already bypasses" : "", p.error ? ": " : "", p.error ? p.error : "");
+-    n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", sids[i],
+-                         p.error ? p.error : p.keep ? "bypass already" : p.reuse ? "entry to redirect" : "free"));
+-  }
+-}
+-
+-// Level 2 (the file service's prepare, just before the first attach): the streams through bypass banks.
++  streamsOf(PS_CONTEXT_BANK, sids);
++  elden_sensor::Plan p{};
++  if (elden_sensor::plan(p, sids, kSmmuBytes, smmuRead))
++    snprintf(gSmmuText, sizeof gSmmuText, "stage-1 candidate bank %u", p.bank);
++  else strlcpy(gSmmuText, "no isolated bank", sizeof gSmmuText);
++}
++
+ int applySmmu()
+ {
+-  if (!gArgs.smmu) {note("SMMU: left alone (sm8750-sensors-smmu=0): the streams must bypass already"); return 0;}
+-  if (!mapSmmu()) return -12;
++  if (!gRoot || !gSmmuVa || !gArgs.smmu || gArgs.bank != PS_CONTEXT_BANK) return -19;
+   Sm8750AppsSmmuGuard guard(0x53454e31u);
+   if (!guard.held) return -16;
+   uint16_t sids[4];
+-  streamsOf(gArgs.bank, sids);
+-  int required = -19;
+-  size_t n = 0;
+-  for (unsigned i = 0; i < 4; ++i) {
+-    const sm8750smmu::SmmuPlan p = sm8750smmu::planSmmuStream(sids[i], kSmmuBytes, smmuRead);
+-    const uint64_t deadline = nowMs() + 100;
+-    const char *failure = sm8750smmu::applySmmuStream(p, sids[i], smmuRead, [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
+-                                                         [deadline] { return nowMs() >= deadline; });
+-    note("SMMU stream %#x: %s (slot %u bank %u)", sids[i], failure ? failure : p.keep ? "left as it was" : "bypass set", p.slot, p.bank);
+-    if (n < sizeof gSmmuText - 1)
+-      n += size_t(snprintf(gSmmuText + n, sizeof gSmmuText - n, "%s%#x %s", i ? ", " : "", sids[i], failure ? failure : p.keep ? "kept" : "bypass"));
+-    if (n > sizeof gSmmuText - 1) n = sizeof gSmmuText - 1;
+-    if (!i) required = failure ? -16 : 0;
+-  }
+-  return required;
++  streamsOf(PS_CONTEXT_BANK, sids);
++  elden_sensor::Plan p{};
++  if (!elden_sensor::plan(p, sids, kSmmuBytes, smmuRead)) return -16;
++  auto rc = elden_sensor::bind(p, gRoot, smmuRead, [](uint32_t o, uint32_t v){wr32(gSmmuVa+o,v); dsb();}, nowMs);
++  // Device-lifetime pins, including an uncertain rollback. Never publish or attach on failure.
++  if (rc != elden_sensor::Result::installed) return -5;
++  __atomic_store_n(&gMappedBank, p.bank, __ATOMIC_RELEASE);
++  return 0;
+ }
+
+ // ------------------------------------------------------------------------------------------------------------ the pack (the ESP)
+@@ -461,10 +460,9 @@
+ // ------------------------------------------------------------------------------------------------------------ the file service
+ SsrCore *gCore;
+ Sm8750AdspChannel *gChannel;
+-IOMemoryMap *gArenaMap;
+ uint8_t *gArena, *gBounce, *gShadow;   // gShadow: the DSP's calls served in normal memory (SensorsRpc.h, SSR_SHADOW_BYTES)
+ volatile uint32_t gChannelUp, gChannelUps;
+-char gArenaText[200] = "none (sm8750-sensors-rpc-pa=0)";
++char gArenaText[200] = "no DMA window";
+
+ void channelState(void *, int up)   // Sm8750Power's DSP thread: record and wake only
+ {
+@@ -514,41 +512,53 @@
+ const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
+                         opTellable};
+
+-// The arena: checked against the known owners of low DRAM and XNU's window, mapped write-combined, zeroed with 8-byte stores. The mapping
+-// takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does: SensorsRpc.c touches it only
+-// through SensorsArena.h's aligned or byte accesses and serves the DSP's calls in normal memory (gShadow).
++// Only the six page-table pages require physical contiguity. The 8 MiB arena can scatter.
++static IOBufferMemoryDescriptor *wire(unsigned bytes, bool contiguous)
++{
++  IOOptionBits flags = kIODirectionInOut;
++  if (contiguous) flags |= kIOMemoryPhysicallyContiguous;
++  auto *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, flags, bytes, 0xffffff000ull);
++  if (!b) return nullptr;
++  if (b->prepare() != kIOReturnSuccess) { b->release(); return nullptr; }
++  return b;
++}
++
++static uint64_t physical(IOBufferMemoryDescriptor *b, unsigned off, unsigned need)
++{
++  IOByteCount span = 0;
++  uint64_t pa = b->getPhysicalSegment(off, &span, kIOMemoryMapperNone);
++  return span >= need ? pa : 0;
++}
++
+ bool mapArena()
+ {
+-  const uint64_t pa = gArgs.rpcPa, bytes = SSR_ARENA_BYTES;
+-  const char *why = nullptr;
+-  if (!pa) return false;
+-  if (ps_arena_check(pa, bytes, &why) == 0 && pa < uint64_t(gPhysBase) + gPhysSize && pa + bytes > uint64_t(gPhysBase)) why = "XNU's memory";
+-  if (why) {
+-    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx refused: %s", (unsigned long long)pa, (unsigned long long)bytes, why);
+-    return false;
+-  }
+-  const char *which = pa == PS_ARENA_DEFAULT ? "the default, the CDSP carveout's sensors slice" : "named by sm8750-sensors-rpc-pa";
+-  if (gArgs.level < 2) {
+-    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx (%s) acceptable, not mapped at level 1", (unsigned long long)pa,
+-             (unsigned long long)bytes, which);
+-    return false;
+-  }
+-  IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);
+-  gArenaMap = m ? m->map(kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+-  if (m) m->release();
++  if (!gArgs.rpcIova || gArgs.level < 2) return false;
++  strlcpy(gArenaText, "stage-1 unavailable", sizeof gArenaText);
++  if (!gArgs.smmu || gArgs.bank != PS_CONTEXT_BANK || !mapSmmu()) return false;
++  gTables = wire(elden_sensor::tableBytes, true);
++  gBacking = wire(SSR_ARENA_BYTES, false);
++  auto *pt = gTables ? static_cast<uint64_t *>(gTables->getBytesNoCopy()) : nullptr;
++  gArena = gBacking ? static_cast<uint8_t *>(gBacking->getBytesNoCopy()) : nullptr;
+   gBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
+   gShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
+-  if (!gArenaMap || !gBounce || !gShadow) {
+-    snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx: cannot map", (unsigned long long)pa, (unsigned long long)bytes);
+-    return false;
+-  }
+-  gArena = reinterpret_cast<uint8_t *>(gArenaMap->getVirtualAddress());
+-  volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gArena);
+-  for (uint64_t i = 0; i < bytes / 8; ++i) z[i] = 0;
+-  dsb();
+-  snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx (%s) mapped write-combined", (unsigned long long)pa, (unsigned long long)bytes,
+-           which);
+-  return true;
++  if (pt && gArena && gBounce && gShadow) {
++    gRoot = physical(gTables, 0, elden_sensor::tableBytes);
++    if (elden_sensor::populate(pt, gRoot, [](unsigned o){return physical(gBacking, o, elden_sensor::page);})) {
++      bzero(gArena, SSR_ARENA_BYTES);
++      dsb();
++      snprintf(gArenaText, sizeof gArenaText, "IOVA %#x + %#x wired, CDSP exclusive",
++               SM8750_SENSOR_IOVA, SSR_ARENA_BYTES);
++      return true;
++    }
++  }
++  if (gBounce) IOFreeData(gBounce, SSR_BOUNCE);
++  if (gShadow) IOFreeData(gShadow, SSR_SHADOW_BYTES);
++  if (gTables) {gTables->complete(); gTables->release();}
++  if (gBacking) {gBacking->complete(); gBacking->release();}
++  gTables = gBacking = nullptr;
++  gBounce = gShadow = gArena = nullptr;
++  gRoot = 0;
++  return false;
+ }
+
+ // ------------------------------------------------------------------------------------------------------------ the SNS ports
+@@ -939,8 +949,8 @@
+ bool Sm8750Sensors::start(IOService *provider)
+ {
+   if (!IOService::start(provider)) return false;
+-  note("start: sm8750-sensors=%u delay=%u settle=%u bank=%u smmu=%u rpc-pa=%#llx nopack=%u channel=%u log=%u", gArgs.level,
+-       gArgs.delay, gArgs.settle, gArgs.bank, gArgs.smmu, (unsigned long long)gArgs.rpcPa, gArgs.nopack, gArgs.channel, gArgs.log);
++  note("start: sm8750-sensors=%u delay=%u settle=%u bank=%u smmu=%u rpc-iova=%#llx nopack=%u channel=%u log=%u", gArgs.level,
++       gArgs.delay, gArgs.settle, gArgs.bank, gArgs.smmu, (unsigned long long)gArgs.rpcIova, gArgs.nopack, gArgs.channel, gArgs.log);
+   note("a client of ErhaiAdsp's DSP (Sm8750AdspContract.h): it never starts, stops or restarts the DSP");
+   if (gArgs.level >= 2)
+     note("file service: rpc-frame=%u (%s) ladder=%u deadline=%u s: a session that is not listening by then is released", gArgs.rpcFrame,
+@@ -958,8 +968,8 @@
+   gGuardLock = IOLockAlloc();
+   gCore = static_cast<SsrCore *>(IOMallocZeroData(sizeof(SsrCore)));
+   gRing = static_cast<Ring *>(IOMallocZeroData(sizeof(Ring)));
+-  if (!gGuardLock || !gCore || !gRing || gArgs.bank < 3 || gArgs.bank > 8) {
+-    stage(-1, gArgs.bank < 3 || gArgs.bank > 8 ? "sm8750-sensors-bank must be 3..8 (the devicetree's compute banks)" : "no memory");
++  if (!gGuardLock || !gCore || !gRing || gArgs.bank != PS_CONTEXT_BANK) {
++    stage(-1, gArgs.bank != PS_CONTEXT_BANK ? "sm8750-sensors-bank must match the board sensor bank" : "no memory");
+     return true;
+   }
+   SgConfig gc;
+@@ -969,7 +979,7 @@
+   // The arena first (level 2 only), then the core with its final configuration, then the channel: an open the DSP made already is
+   // answered at the registration, and its state must find the core ready.
+   const bool arena = mapArena();
+-  const SsrConfig cfg = {gArena, gArgs.rpcPa, SSR_ARENA_BYTES, gBounce, 1 /* Linux's first client id */, gArgs.bank, gArgs.log,
++  const SsrConfig cfg = {gArena, gArgs.rpcIova, SSR_ARENA_BYTES, gBounce, 1 /* Linux's first client id */, gArgs.bank, gArgs.log,
+                          gArgs.rpcFrame ? gArgs.rpcFrame : SSR_FRAME_PAG, gArgs.rpcLadder ? 0u : 1u, gArgs.rpcDeadline * 1000u, gShadow};
+   ssr_core_init(gCore, &kRpcOps, &cfg);
+   if (gArgs.channel || gArgs.level >= 2) {
+@@ -1040,6 +1050,8 @@
+   else snprintf(line, sizeof line, "not announced (generation %u)", gSns.generation);
+   setProperty("sm8750-sensors-sns", line);
+   setProperty("sm8750-sensors-pack", gPackText);
++  const unsigned bank = __atomic_load_n(&gMappedBank, __ATOMIC_ACQUIRE);
++  if (bank) snprintf(gSmmuText, sizeof gSmmuText, "stage-1 bank %u (4 streams)", bank);
+   setProperty("sm8750-sensors-smmu", gSmmuText);
+   setProperty("sm8750-sensors-arena", gArenaText);
+   const SsrStatus &s = gCore->status;   // a snapshot for a line: a torn counter does no harm
+diff --git a/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c b/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
+--- a/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
++++ b/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
+@@ -766,14 +766,9 @@
+     d = sensors_dsp_of(&h);
+     CHECK(d.fatal && !d.dsp_up);
+     const char *why = NULL;
+-    // the default: the sensors' slice of the CDSP carveout, exactly the arena's size, the whole of it
+-    CHECK(PS_ARENA_DEFAULT == 0x9d200000ull && SM8750_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
+-    CHECK(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && !why);
+-    CHECK(SM8750_DSP_MEMORY_SENSORS + SM8750_DSP_MEMORY_SENSORS_BYTES == SM8750_DSP_MEMORY_AUDIO);
+-    CHECK(SM8750_DSP_MEMORY_AUDIO + SM8750_DSP_MEMORY_AUDIO_BYTES == SM8750_DSP_MEMORY_SPARE);
+-    CHECK(SM8750_DSP_MEMORY_SPARE + SM8750_DSP_MEMORY_SPARE_BYTES == SM8750_DSP_MEMORY_BASE + SM8750_DSP_MEMORY_BYTES);
+-    CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
+-    CHECK(ps_arena_check(SM8750_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare slice"));
++    CHECK(PS_ARENA_DEFAULT == 0x60000000u && SM8750_SENSOR_IOVA_BYTES == SSR_ARENA_BYTES);
++    CHECK(ps_arena_check(SM8750_DSP_MEMORY_BASE, SM8750_DSP_MEMORY_BYTES, &why) && strstr(why, "cdsp"));
++    CHECK(ps_arena_check(0x9da00000ull, 0x1000, &why) && strstr(why, "cdsp"));
+     // the users named in the task: the console mailbox, the GPU's ZAP, Sm8750Video, the ADSP's carveouts
+     CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "cvp"));
+     CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "cvp"));   // the page below the default
+@@ -790,10 +785,10 @@
+     CHECK(ps_arena_check(0x80800000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "gunyah-hyp"));
+     CHECK(ps_arena_check(0xfc000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "vm"));
+     CHECK(ps_arena_check(0xf3900000ull, SSR_ARENA_BYTES, &why) && strstr(why, "trust-ui-vm"));
+-    CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
+-    CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
++    CHECK(ps_arena_check(0xa7000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "physical sensor arena disabled"));
++    CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "physical sensor arena disabled"));
+     CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
+-    CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "outside sensor allocation"));
++    CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "physical sensor arena disabled"));
+     CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
+     for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default
+         CHECK(ps_arena_check(ps_reserved[i].base & ~0xfffull, 0x1000, &why) && why);

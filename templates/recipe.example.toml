@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Lenovo Legion Y700 Gen 4 (TB322FC / elden) — Custom Account / Clean Setup Recipe Template
+#
+# 用法 / Usage:
+#   1. 复制本文件到仓库外部（如 /tmp/my-elden-recipe.toml），避免把个人密码误提交到 Git：
+#        cp templates/recipe.example.toml /tmp/my-elden-recipe.toml
+#   2. 按需编辑下面的 [settings] 段落后，在组装系统盘时传入 --recipe：
+#        sudo python3 scripts/elden-assemble-macos.py \
+#          --prebuilt <prebuilt目录> --upstream <upstream目录> --fw-dir <固件目录> \
+#          --work /tmp/elden-work --disk-size-mib 458472 --recipe /tmp/my-elden-recipe.toml
+#      （Linux 预编译组装 scripts/elden-assemble-linux.py 与源码构建 ./tools/build desktop 同样支持 --recipe）
+#
+# ==============================================================================
+# 模式 A（推荐日常使用）：自定义本地管理员账号 + 跳过首次设置助理
+# Mode A (Recommended): Custom local admin account + skip Setup Assistant
+# ==============================================================================
+[settings]
+# 用户名仅允许小写字母、数字、下划线，且以小写字母开头（最长 31 字符）
+user = "myuser"
+# 强烈建议改为你自己的密码，不要沿用上游默认密码（装机后也可在系统设置里随时无损修改）
+password = "change-me-please"
+# 系统语言与地区（简体中文: zh-Hans / zh_CN；英文: en / en_US）
+language = "zh-Hans"
+locale = "zh_CN"
+time_zone = "Asia/Shanghai"
+# true = 开机自动免密进桌面（锁屏或 sudo 仍使用上面的密码）；false = 每次开机停在登录界面输密码
+auto_login = true
+# true = 预启辅助功能软键盘，便于无外接键盘时在登录界面触控输入
+accessibility_keyboard = true
+# true = 跳过苹果 Setup Assistant，冷开机直接进入桌面
+skip_setup = true
+# 可选（默认注释不启用）：首次登录时一次性初始化屏幕方向（90 或 270 为横屏，0 为物理竖屏），
+# 仅在首次登录时执行一次，不会锁定自动旋转（拿起来转动平板仍会正常自动旋转）。
+# initial_rotation = 90
+
+# ==============================================================================
+# 模式 B（纯净原生引导 · 当前实测不可用 / 见 Issue #31）：
+# Mode B (Clean Native Setup Assistant · Currently blocked on macOS 27.3 / Issue #31):
+#   不预建本地账号直接进原生 Setup Assistant（skip_setup = false 或 --clean-setup）在
+#   macOS 27.3 (26C62) 实机上会被系统拦截弹窗「检测到手动重新格式化的磁盘（Manually
+#   Reformatted Disk Detected）」，仅提供「关机」和「抹掉并恢复」两个按钮无法继续。
+#   日常装机请务必使用上方模式 A（预建自定义用户名与密码，skip_setup = true）。
+# ==============================================================================
